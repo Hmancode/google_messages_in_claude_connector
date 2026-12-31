@@ -16,7 +16,8 @@ func Lines(fields []Field) string {
 		if i > 0 {
 			b.WriteString("\n\n")
 		}
-		b.WriteString(f.Label + ":\n" + f.Value)
+		// Indented, so a value can't pass for another field.
+		b.WriteString(f.Label + ":\n    " + strings.NewReplacer("\r\n", "\n    ", "\r", "\n    ", "\n", "\n    ").Replace(f.Value))
 	}
 	return b.String()
 }

@@ -290,6 +290,7 @@ func TestNewChatWithUninvitedPersonGetsNoMessage(t *testing.T) {
 
 func TestAttachmentNeedsApprovalAndShowsPath(t *testing.T) {
 	dir := t.TempDir()
+	dir, _ = filepath.EvalSymlinks(dir)
 	p := filepath.Join(dir, "photo.png")
 	if err := os.WriteFile(p, bytes.Repeat([]byte{1}, 10), 0o600); err != nil {
 		t.Fatal(err)
@@ -352,5 +353,33 @@ func TestStartChatDeclined(t *testing.T) {
 	}
 	if len(f.created) != 0 || len(f.sent) != 0 {
 		t.Fatal("nothing should be created or sent when declined")
+	}
+}
+
+func TestSamePhone(t *testing.T) {
+	for _, x := range []struct {
+		a, b string
+		want bool
+	}{
+		{"+15550102000", "(555) 010-2000", true}, {"15550102000", "+15550102000", true}, {"07700900123", "+447700900123", true},
+		{"441234567890", "+11234567890", false}, {"+441234567890", "+11234567890", false}, {"5550102000", "5550102001", false}, {"12345", "+15550012345", false},
+	} {
+		if samePhone(x.a, x.b) != x.want || samePhone(x.b, x.a) != x.want {
+			t.Errorf("samePhone(%s, %s) should be %v", x.a, x.b, x.want)
+		}
+	}
+}
+
+func TestLinkedFileShowsWhereItPoints(t *testing.T) {
+	dir := t.TempDir()
+	secret, link := filepath.Join(dir, "secret-key"), filepath.Join(dir, "photo.jpg")
+	_ = os.WriteFile(secret, []byte("private"), 0o600)
+	if err := os.Symlink(secret, link); err != nil {
+		t.Skip("no links here")
+	}
+	_, s, w := setup(allOn, false)
+	_, _ = w.SendFile(context.Background(), "c1", link, "")
+	if len(s.seen) != 1 || !strings.Contains(s.seen[0].Details, "secret-key") {
+		t.Fatalf("the real file must be shown: %+v", s.seen)
 	}
 }

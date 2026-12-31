@@ -12,7 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
+	"unicode/utf16"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -24,7 +24,7 @@ import (
 // Form limits.
 const (
 	answerTime  = 5 * time.Minute // answers after this are refused
-	maxFormText = 4000            // characters Claude's apps show
+	maxFormText = 4000            // characters Claude's apps show, counted as they do (UTF-16)
 	maxOpen     = 3               // unanswered forms per token
 	formKey     = "approval"
 	choiceKey   = "choice"
@@ -91,7 +91,7 @@ func canAsk(req *mcp.CallToolRequest) bool {
 // formText is what the user reads. It refuses rather than cut anything off.
 func formText(asker string, p *gm.Plan) (string, error) {
 	s := "NOT DONE YET. " + confirm.Name(asker) + " wants to " + strings.ToUpper(p.Title) + ". " + confirm.Paragraph(p.Fields)
-	if utf8.RuneCountInString(s) > maxFormText {
+	if len(utf16.Encode([]rune(s))) > maxFormText {
 		return "", errors.New("the details are too long to show the user in full, so this can't be sent. Use a shorter message or fewer people")
 	}
 	return s, nil
@@ -187,6 +187,18 @@ func (a *Approver) answered(owner int64, tool string, params *mcp.CallToolParams
 		return "", "don't send", errDeclined
 	}
 	return st.Fingerprint, "send", nil
+}
+
+// drop forgets a form that was never shown.
+func (a *Approver) drop(form *mcp.CallToolResult) {
+	body, _, _ := strings.Cut(form.RequestState, ".")
+	b, _ := base64.RawURLEncoding.DecodeString(body)
+	var st formState
+	if json.Unmarshal(b, &st) == nil {
+		a.mu.Lock()
+		delete(a.open, st.ID)
+		a.mu.Unlock()
+	}
 }
 
 // Sweep forgets forms nobody answered in time.

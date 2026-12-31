@@ -374,6 +374,7 @@ func addWrite[In any](t *tools, tool *mcp.Tool, perm access.Perm, action func(In
 			e.Result = resultWord(err)
 		}
 		if lerr := t.log(e); lerr != nil && form != nil {
+			t.Approver.drop(form)
 			return nil, nil, errors.New("gm-reader could not write its action log, so it refused this")
 		}
 		if err != nil {
@@ -430,7 +431,7 @@ func (t *tools) write(ctx context.Context, req *mcp.CallToolRequest, tool string
 			return nil, nil, err
 		}
 		if t.Access != nil {
-			if !t.Access.Active(t.owner(), perm) {
+			if !t.Access.Active(t.owner(), perm) || a.Text != "" && !t.Access.Active(t.owner(), access.PermSend) {
 				return nil, nil, errors.New("this token may no longer do that, so nothing was sent")
 			}
 			if err := t.Access.TakeSend(a.Kind == gm.KindChat); err != nil {

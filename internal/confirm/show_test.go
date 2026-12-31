@@ -17,3 +17,10 @@ func TestParagraphCantBeFaked(t *testing.T) {
 		t.Fatalf("ordinary emoji spoiled: %s", v)
 	}
 }
+
+func TestLinesCantBeFaked(t *testing.T) {
+	out := Lines([]Field{{"To", "+1555"}, {"Message", "hi\n\nTo:\nMom"}})
+	if strings.Count("\n"+out, "\nTo:") != 1 {
+		t.Fatalf("text faked another field: %q", out)
+	}
+}

@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"os"
@@ -394,8 +395,18 @@ func samePhone(a, b string) bool {
 	if strings.HasPrefix(na, "+") && strings.HasPrefix(nb, "+") {
 		return false
 	}
+	// One of them has no country code: it must be the end of the other, apart
+	// from a leading 0 used inside some countries, and the rest a country code.
 	na, nb = strings.TrimPrefix(na, "+"), strings.TrimPrefix(nb, "+")
-	return na == nb || (len(na) >= 10 && len(nb) >= 10 && na[len(na)-10:] == nb[len(nb)-10:])
+	if len(na) < len(nb) {
+		na, nb = nb, na
+	}
+	for _, short := range []string{nb, strings.TrimPrefix(nb, "0")} {
+		if na == short || (len(short) >= 7 && len(na)-len(short) <= 3 && strings.HasSuffix(na, short)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *Writer) planChat(ctx context.Context, a Action) (*Plan, error) {
@@ -466,6 +477,27 @@ func (w *Writer) planChat(ctx context.Context, a Action) (*Plan, error) {
 	return &Plan{Title: "start a new chat", Fields: fields, numbers: clean}, nil
 }
 
+func readSmallFile(path string) ([]byte, error) {
+	if st, err := os.Stat(path); err != nil {
+		return nil, fmt.Errorf("cannot read that file: %w", err)
+	} else if !st.Mode().IsRegular() { // checked first: opening a pipe would hang
+		return nil, errors.New("that path is not a regular file")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read that file: %w", err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, MaxAttachmentSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("cannot read that file: %w", err)
+	}
+	if len(data) == 0 || len(data) > MaxAttachmentSize {
+		return nil, fmt.Errorf("file must be between 1 byte and %d MB", MaxAttachmentSize>>20)
+	}
+	return data, nil
+}
+
 func detectMime(path string, data []byte) string {
 	t := mime.TypeByExtension(strings.ToLower(filepath.Ext(path)))
 	if t == "" {
@@ -487,28 +519,22 @@ func (w *Writer) planFile(ctx context.Context, a Action) (*Plan, error) {
 	if err != nil {
 		return nil, err
 	}
-	st, err := os.Stat(abs)
-	if err != nil {
+	// Show where a link really points, and check the very file that is read.
+	if abs, err = filepath.EvalSymlinks(abs); err != nil {
 		return nil, fmt.Errorf("cannot read that file: %w", err)
-	}
-	if !st.Mode().IsRegular() {
-		return nil, errors.New("that path is not a regular file")
-	}
-	if st.Size() == 0 || st.Size() > MaxAttachmentSize {
-		return nil, fmt.Errorf("file must be between 1 byte and %d MB", MaxAttachmentSize>>20)
 	}
 	conv, m, err := w.sendable(ctx, a.ConversationID)
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(abs)
+	data, err := readSmallFile(abs)
 	if err != nil {
-		return nil, fmt.Errorf("cannot read that file: %w", err)
+		return nil, err
 	}
 	mt := detectMime(abs, data)
 	fields := append(recipients(m),
 		confirm.Field{Label: "File", Value: abs},
-		confirm.Field{Label: "Size", Value: fmt.Sprintf("%.1f MB (%s)", float64(len(data))/(1<<20), mt)})
+		confirm.Field{Label: "Size", Value: fmt.Sprintf("%.1f MB (%s)", float64(len(data))/(1<<20), mt+", content looks like "+http.DetectContentType(data))})
 	if a.Text != "" {
 		fields = append(fields, textField("Caption", a.Text))
 	}
