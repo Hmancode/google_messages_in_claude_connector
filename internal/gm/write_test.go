@@ -26,6 +26,7 @@ type fakeAPI struct {
 	convs     map[string]*gmproto.Conversation
 	messages  []*gmproto.Message
 	cursors   []*gmproto.Cursor
+	extra     []*gmproto.ContactNumber // uninvited people in new chats
 }
 
 func newFake() *fakeAPI {
@@ -50,7 +51,7 @@ func (f *fakeAPI) Disconnect()                        {}
 func (f *fakeAPI) IsConnected() bool                  { return true }
 func (f *fakeAPI) IsLoggedIn() bool                   { return true }
 func (f *fakeAPI) FetchConfig(context.Context) error  { return nil }
-func (f *fakeAPI) StartGaiaPairing(context.Context, context.Context) (string, *libgm.PairingSession, error) {
+func (f *fakeAPI) StartGaiaPairing(context.Context, context.Context, *libgm.BotGuardToken) (string, *libgm.PairingSession, error) {
 	return "", nil, errors.New("not in tests")
 }
 func (f *fakeAPI) FinishGaiaPairing(context.Context, *libgm.PairingSession) (string, error) {
@@ -76,7 +77,7 @@ func (f *fakeAPI) FetchMessages(_ context.Context, _ string, _ int64, cur *gmpro
 	f.cursors = append(f.cursors, cur)
 	return &gmproto.ListMessagesResponse{Messages: f.messages}, nil
 }
-func (f *fakeAPI) ListContacts(context.Context) (*gmproto.ListContactsResponse, error) {
+func (f *fakeAPI) ListContacts(context.Context, string) (*gmproto.ListContactsResponse, error) {
 	return &gmproto.ListContactsResponse{}, nil
 }
 func (f *fakeAPI) SendMessage(_ context.Context, r *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
@@ -93,6 +94,9 @@ func (f *fakeAPI) GetOrCreateConversation(_ context.Context, r *gmproto.GetOrCre
 	f.rec("GetOrCreateConversation")
 	f.created = append(f.created, r)
 	c := &gmproto.Conversation{ConversationID: "new1", DefaultOutgoingID: "me1"}
+	for _, n := range append(r.GetNumbers(), f.extra...) {
+		c.Participants = append(c.Participants, &gmproto.Participant{ID: &gmproto.SmallInfo{ParticipantID: n.GetNumber(), Number: n.GetNumber()}, IsVisible: true})
+	}
 	f.convs["new1"] = c
 	return &gmproto.GetOrCreateConversationResponse{Conversation: c, Status: gmproto.GetOrCreateConversationResponse_SUCCESS}, nil
 }
@@ -125,11 +129,28 @@ func (s *scripted) Confirm(_ context.Context, r confirm.Request) error {
 
 var allOn = Policy{AllowSend: true, AllowReact: true, AllowAttachments: true, AllowNewChats: true}
 
+// Short forms of the actions.
+func (w *Writer) SendText(ctx context.Context, conv, text, reply string) (Result, error) {
+	return w.Do(ctx, Action{Kind: KindMessage, ConversationID: conv, Text: text, ReplyTo: reply})
+}
+func (w *Writer) React(ctx context.Context, conv, id, emoji string, remove bool) error {
+	_, err := w.Do(ctx, Action{Kind: KindReact, ConversationID: conv, MessageID: id, Emoji: emoji, Remove: remove})
+	return err
+}
+func (w *Writer) SendFile(ctx context.Context, conv, path, caption string) (Result, error) {
+	return w.Do(ctx, Action{Kind: KindFile, ConversationID: conv, Path: path, Text: caption})
+}
+func (w *Writer) StartChat(ctx context.Context, nums []string, name, text string) (Result, error) {
+	return w.Do(ctx, Action{Kind: KindChat, Numbers: nums, GroupName: name, Text: text})
+}
+
 func setup(p Policy, answer bool) (*fakeAPI, *scripted, *Writer) {
 	f := newFake()
 	c := newWithAPI(f, zerolog.Nop(), nopEvents{})
 	s := &scripted{answer: answer}
-	return f, s, NewWriter(c, p, s)
+	return f, s, NewWriter(c, p, s, func(conv, id string) (model.Message, bool) {
+		return model.Message{ID: id, ConversationID: "c1", SenderName: "Mom", Text: "earlier text"}, conv == "c1" && strings.HasPrefix(id, "m")
+	})
 }
 
 func countCalls(f *fakeAPI, name string) int {
@@ -155,7 +176,7 @@ func TestEverythingOffByPolicy(t *testing.T) {
 	if _, err := w.SendFile(ctx, "c1", "x.png", ""); !errors.As(err, &na) {
 		t.Errorf("file: expected ErrNotAllowed, got %v", err)
 	}
-	if _, _, err := w.StartChat(ctx, []string{"+15550001111"}, "", ""); !errors.As(err, &na) {
+	if _, err := w.StartChat(ctx, []string{"+15550001111"}, "", ""); !errors.As(err, &na) {
 		t.Errorf("start chat: expected ErrNotAllowed, got %v", err)
 	}
 	if len(f.calls) != 0 || len(s.seen) != 0 {
@@ -205,13 +226,65 @@ func TestSendOnlyToExistingChats(t *testing.T) {
 	}
 }
 
-func TestReactNoDialog(t *testing.T) {
+func TestReactAsksAndShowsTheMessage(t *testing.T) {
 	f, s, w := setup(allOn, false)
+	if err := w.React(context.Background(), "c1", "m1", "❤️", false); !errors.Is(err, confirm.ErrDeclined) {
+		t.Fatal(err)
+	}
+	if len(f.reactions) != 0 || len(s.seen) != 1 || !strings.Contains(s.seen[0].Details, "earlier text") {
+		t.Fatalf("a reaction must ask first and show the message: %+v", s.seen)
+	}
+	f, _, w = setup(allOn, true)
 	if err := w.React(context.Background(), "c1", "m1", "❤️", false); err != nil {
 		t.Fatal(err)
 	}
-	if len(s.seen) != 0 || len(f.reactions) != 1 || f.reactions[0].GetAction() != gmproto.SendReactionRequest_ADD {
-		t.Fatalf("react should not show a dialog and should add: dialogs=%d reactions=%v", len(s.seen), f.reactions)
+	if len(f.reactions) != 1 || f.reactions[0].GetAction() != gmproto.SendReactionRequest_ADD {
+		t.Fatalf("reactions=%v", f.reactions)
+	}
+	if err := w.React(context.Background(), "c1", "unknown", "❤️", false); err == nil {
+		t.Fatal("a message gm-reader can't show must not be reacted to")
+	}
+	if err := w.React(context.Background(), "c1", "m1", "hello", false); err == nil {
+		t.Fatal("text is not an emoji")
+	}
+}
+
+func TestPerformOnlyWhatWasApproved(t *testing.T) {
+	f, _, w := setup(allOn, true)
+	ctx := context.Background()
+	a := Action{Kind: KindMessage, ConversationID: "c1", Text: "hello"}
+	p, err := w.Prepare(ctx, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if countCalls(f, "SendMessage") != 0 {
+		t.Fatal("preparing must not send")
+	}
+	b := a
+	b.Text = "hello!"
+	if _, err := w.Perform(ctx, b, p.Fingerprint); !errors.Is(err, ErrChanged) {
+		t.Fatalf("changed text: %v", err)
+	}
+	if _, err := w.Perform(ctx, a, ""); !errors.Is(err, ErrChanged) {
+		t.Fatalf("no approval: %v", err)
+	}
+	f.convs["c1"].Participants = append(f.convs["c1"].Participants, &gmproto.Participant{ID: &gmproto.SmallInfo{ParticipantID: "p9", Number: "+15550009999"}, IsVisible: true})
+	if _, err := w.Perform(ctx, a, p.Fingerprint); !errors.Is(err, ErrChanged) {
+		t.Fatalf("new group member: %v", err)
+	}
+	if countCalls(f, "SendMessage") != 0 {
+		t.Fatal("something was sent without approval")
+	}
+}
+
+func TestNewChatWithUninvitedPersonGetsNoMessage(t *testing.T) {
+	f, _, w := setup(allOn, true)
+	f.extra = []*gmproto.ContactNumber{{Number: "+15550007777"}}
+	if _, err := w.StartChat(context.Background(), []string{"+15550001111"}, "", "secret plan"); err == nil {
+		t.Fatal("expected an error")
+	}
+	if len(f.sent) != 0 {
+		t.Fatal("the message went to someone the user didn't approve")
 	}
 }
 
@@ -253,12 +326,12 @@ func TestCaptionNeedsSendPermission(t *testing.T) {
 
 func TestStartChat(t *testing.T) {
 	f, s, w := setup(allOn, true)
-	conv, res, err := w.StartChat(context.Background(), []string{"(555) 000-1111", "+1 555 000 2222"}, "Trip", "hi all")
+	res, err := w.StartChat(context.Background(), []string{"(555) 000-1111", "+1 555 000 2222"}, "Trip", "hi all")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if conv.ID != "new1" || res == nil {
-		t.Fatalf("unexpected result %+v %+v", conv, res)
+	if res.ConversationID != "new1" || len(f.sent) != 1 {
+		t.Fatalf("unexpected result %+v", res)
 	}
 	if len(s.seen) != 1 {
 		t.Fatalf("one dialog should cover creating the chat and the first message, got %d", len(s.seen))
@@ -267,14 +340,14 @@ func TestStartChat(t *testing.T) {
 	if nums[0].GetNumber() != "5550001111" || nums[1].GetNumber() != "+15550002222" {
 		t.Fatalf("numbers not normalized: %v", nums)
 	}
-	if _, _, err := w.StartChat(context.Background(), []string{"not a number"}, "", ""); err == nil {
+	if _, err := w.StartChat(context.Background(), []string{"not a number"}, "", ""); err == nil {
 		t.Fatal("expected an error for a bad number")
 	}
 }
 
 func TestStartChatDeclined(t *testing.T) {
 	f, _, w := setup(allOn, false)
-	if _, _, err := w.StartChat(context.Background(), []string{"+15550001111"}, "", "hey"); !errors.Is(err, confirm.ErrDeclined) {
+	if _, err := w.StartChat(context.Background(), []string{"+15550001111"}, "", "hey"); !errors.Is(err, confirm.ErrDeclined) {
 		t.Fatalf("expected ErrDeclined, got %v", err)
 	}
 	if len(f.created) != 0 || len(f.sent) != 0 {

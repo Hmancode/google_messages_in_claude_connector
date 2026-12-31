@@ -5,7 +5,7 @@
 set -u
 cd "$(dirname "$0")/.."
 
-banned='MarkRead|DeleteMessage|DeleteConversation|UpdateConversation|SetTyping|UpdateSettings|RegisterPush|SetActiveSession|Unpair|UnpairBugle|UnpairGaia|StartUploadMedia|FinalizeUploadMedia|DoGaiaPairing|DownloadMedia|GetFullSizeImage|Reconnect'
+banned='MarkRead|DeleteMessage|DeleteConversation|UpdateConversation|SetTyping|UpdateSettings|RegisterPush|SetActiveSession|Unpair|UnpairBugle|UnpairGaia|StartUploadMedia|FinalizeUploadMedia|AddParticipantToRCSGroup|RemoveParticipantFromRCSGroup|LeaveRCSGroup|CancelGaiaPairing|ListStickerPacks|DownloadSticker|DownloadMedia|GetFullSizeImage|Reconnect'
 write='SendMessage|SendReaction|GetOrCreateConversation|UploadMedia'
 status=0
 

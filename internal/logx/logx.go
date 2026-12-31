@@ -8,6 +8,7 @@ package logx
 import (
 	"io"
 	"os"
+	"sync"
 
 	"github.com/rs/zerolog"
 
@@ -23,11 +24,8 @@ func Open(debug bool) (zerolog.Logger, zerolog.Logger, io.Closer, error) {
 	if err != nil {
 		return zerolog.Nop(), zerolog.Nop(), nopCloser{}, err
 	}
-	if st, err := os.Stat(p); err == nil && st.Size() > maxLogSize {
-		_ = os.Rename(p, p+".1")
-	}
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
+	f := &rotating{path: p}
+	if err := f.open(); err != nil {
 		return zerolog.Nop(), zerolog.Nop(), nopCloser{}, err
 	}
 	level := zerolog.InfoLevel
@@ -41,3 +39,56 @@ func Open(debug bool) (zerolog.Logger, zerolog.Logger, io.Closer, error) {
 type nopCloser struct{}
 
 func (nopCloser) Close() error { return nil }
+
+// rotating is the log file. Past maxLogSize it becomes gm-reader.log.1 and a
+// new one starts, so an always-on server's log can't grow forever.
+type rotating struct {
+	mu   sync.Mutex
+	path string
+	f    *os.File
+	size int64
+}
+
+func (r *rotating) open() error {
+	if st, err := os.Stat(r.path); err == nil && st.Size() > maxLogSize {
+		_ = os.Rename(r.path, r.path+".1")
+	}
+	f, err := os.OpenFile(r.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	r.f, r.size = f, 0
+	if st, err := f.Stat(); err == nil {
+		r.size = st.Size()
+	}
+	return nil
+}
+
+func (r *rotating) Write(b []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.f == nil {
+		return 0, os.ErrClosed
+	}
+	if r.size > maxLogSize {
+		r.f.Close()
+		r.f = nil
+		if err := r.open(); err != nil {
+			return 0, err
+		}
+	}
+	n, err := r.f.Write(b)
+	r.size += int64(n)
+	return n, err
+}
+
+func (r *rotating) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.f == nil {
+		return nil
+	}
+	err := r.f.Close()
+	r.f = nil
+	return err
+}

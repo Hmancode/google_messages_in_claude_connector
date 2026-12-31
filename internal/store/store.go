@@ -90,7 +90,7 @@ func Open(path string) (*Store, error) {
 		if err := fts5.Register(c); err != nil {
 			return err
 		}
-		pragmas := "PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;"
+		pragmas := "PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;"
 		if !inMemory {
 			pragmas += " PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
 		}
@@ -213,6 +213,70 @@ func scanConversation(row interface{ Scan(...any) error }) (model.Conversation, 
 }
 
 const convCols = `id, name, is_group, unread, read_only, last_message_ts, participants_json`
+
+// UseFilter marks the cache as holding only content that passed filter rules
+// of this version. A cache made without them, or with other rules, is emptied.
+func (s *Store) UseFilter(version int) error {
+	id := 0x474D0000 + version
+	var have int
+	if err := s.db.QueryRow("PRAGMA application_id").Scan(&have); err != nil {
+		return err
+	}
+	if have == id {
+		return nil
+	}
+	if _, err := s.db.Exec("DELETE FROM messages; DELETE FROM conversations;"); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec("VACUUM"); err != nil {
+		return err
+	}
+	_, err := s.db.Exec(fmt.Sprintf("PRAGMA application_id=%d", id))
+	return err
+}
+
+// ForgetChat removes a conversation and its messages from the cache.
+// It never touches the phone.
+func (s *Store) ForgetChat(id string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, q := range []string{`DELETE FROM messages WHERE conversation_id = ?`, `DELETE FROM conversations WHERE id = ?`} {
+		if _, err := tx.Exec(q, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ConversationIDs lists every cached conversation.
+func (s *Store) ConversationIDs() ([]string, error) {
+	rows, err := s.db.Query(`SELECT id FROM conversations ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// Message returns one cached message.
+func (s *Store) Message(convID, id string) (model.Message, bool, error) {
+	m, err := scanMessage(s.db.QueryRow(`SELECT `+msgCols+` FROM messages WHERE conversation_id = ? AND id = ?`, convID, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return m, false, nil
+	}
+	return m, err == nil, err
+}
 
 // Conversations lists cached conversations, most recent first.
 func (s *Store) Conversations(limit int, onlyGroups bool) ([]model.Conversation, error) {

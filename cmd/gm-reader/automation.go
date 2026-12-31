@@ -8,8 +8,6 @@ import (
 	"os"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/Hmancode/google_messages_in_claude_connector/internal/clipboard"
 	"github.com/Hmancode/google_messages_in_claude_connector/internal/hook"
@@ -22,9 +20,6 @@ const automationUsage = `gm-reader automation: features for building an assistan
   gm-reader automation groups contacts          Any group chat with at least one saved contact
   gm-reader automation groups 884,1028          Only these group chats (by conversation ID)
   gm-reader automation groups none              No group chats
-  gm-reader automation replies on --signature "- Sam's assistant"
-        [--max-chars 280] [--per-chat-hour 3] [--daily 15] [--window-minutes 120]
-  gm-reader automation replies off
   gm-reader automation hook on --url https://...  (copy the token first; it's read from the clipboard)
         [--token-file PATH] [--batch-seconds 45]
   gm-reader automation hook off
@@ -46,35 +41,11 @@ func printAutomation(a session.Automation) {
 	default:
 		fmt.Println("  Chats:            one-on-one chats with saved contacts, plus groups " + strings.Join(a.Groups, ", "))
 	}
-	r := a.Replies.Limits()
-	if a.Replies.Enabled {
-		fmt.Printf("  Labeled replies:  ON, signed %q\n", r.Signature)
-		fmt.Printf("                    up to %d characters, %d per chat per hour, %d per day, only answering messages under %d min old\n",
-			r.MaxChars, r.PerChatHour, r.DailyMax, r.WindowMinutes)
-	} else {
-		fmt.Println("  Labeled replies:  off")
-	}
 	if a.Hook.Enabled {
 		fmt.Printf("  New-text hook:    ON, sends to %s (token saved: %v)\n", hook.Host(a.Hook.URL), a.Hook.Token != "")
 	} else {
 		fmt.Println("  New-text hook:    off")
 	}
-}
-
-func checkSignature(sig string) error {
-	sig = strings.TrimSpace(sig)
-	if sig == "" {
-		return errors.New("--signature is required, so people can tell the reply didn't come from you personally")
-	}
-	if utf8.RuneCountInString(sig) > 60 {
-		return errors.New("keep the signature under 60 characters")
-	}
-	for _, r := range sig {
-		if unicode.IsControl(r) {
-			return errors.New("the signature can't contain line breaks or control characters")
-		}
-	}
-	return nil
 }
 
 func readToken(tokenFile string) (string, error) {
@@ -153,40 +124,6 @@ func runAutomation(ctx context.Context, args []string) error {
 			}
 		}
 		a.Groups = ids
-
-	case "replies":
-		if len(args) < 2 {
-			return errors.New("usage: gm-reader automation replies on --signature \"...\"   (or: replies off)")
-		}
-		switch args[1] {
-		case "off":
-			a.Replies.Enabled = false
-		case "on":
-			fs := flag.NewFlagSet("replies on", flag.ExitOnError)
-			sig := fs.String("signature", a.Replies.Signature, "signature added to every labeled reply")
-			maxChars := fs.Int("max-chars", a.Replies.Limits().MaxChars, "maximum characters per reply")
-			perHour := fs.Int("per-chat-hour", a.Replies.Limits().PerChatHour, "maximum labeled replies per chat in any hour")
-			daily := fs.Int("daily", a.Replies.Limits().DailyMax, "maximum labeled replies per day")
-			window := fs.Int("window-minutes", a.Replies.Limits().WindowMinutes, "only answer messages newer than this")
-			_ = fs.Parse(args[2:])
-			if err := checkSignature(*sig); err != nil {
-				return err
-			}
-			switch {
-			case *maxChars < 20 || *maxChars > 600:
-				return errors.New("--max-chars must be between 20 and 600")
-			case *perHour < 1 || *perHour > 10:
-				return errors.New("--per-chat-hour must be between 1 and 10")
-			case *daily < 1 || *daily > 100:
-				return errors.New("--daily must be between 1 and 100")
-			case *window < 5 || *window > 24*60:
-				return errors.New("--window-minutes must be between 5 and 1440")
-			}
-			a.Replies = session.ReplySettings{Enabled: true, Signature: strings.TrimSpace(*sig), MaxChars: *maxChars, PerChatHour: *perHour, DailyMax: *daily, WindowMinutes: *window}
-			loosen += fmt.Sprintf("turn ON labeled replies: Claude may send short replies signed %q WITHOUT asking you first\n", a.Replies.Signature)
-		default:
-			return errors.New("use: replies on   or   replies off")
-		}
 
 	case "hook":
 		if len(args) < 2 {

@@ -3,6 +3,7 @@
 package syncer
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"sort"
@@ -14,6 +15,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/Hmancode/google_messages_in_claude_connector/internal/confirm"
+	"github.com/Hmancode/google_messages_in_claude_connector/internal/filter"
 	"github.com/Hmancode/google_messages_in_claude_connector/internal/gm"
 	"github.com/Hmancode/google_messages_in_claude_connector/internal/hook"
 	"github.com/Hmancode/google_messages_in_claude_connector/internal/model"
@@ -27,13 +29,28 @@ const PairingLifetime = 14 * 24 * time.Hour
 
 const pageSize = 50
 
+// How long to wait before taking the session back from a browser (doubling).
+const (
+	reclaimAfter = 30 * time.Minute
+	reclaimMax   = 6 * time.Hour
+)
+
 // Options tune the background sync.
 type Options struct {
 	Conversations int           // recent conversations to keep synced
 	History       int           // messages per conversation to fetch on first sync
 	RefreshEvery  time.Duration // how often to look for changes
 	LiveTimeout   time.Duration // how long a live request may take
+	// Server is for the always-on shared server: only chats with saved contacts
+	// are visible, login codes are hidden, and lost connections are taken back.
+	Server bool
+	// OnMessage, if set, is told about each new incoming message.
+	OnMessage func(conversationID, messageID string, at time.Time)
 }
+
+// ServerMaxText is the longest text the shared server sends, so the whole text
+// always fits in the approval form.
+const ServerMaxText = 2000
 
 func (o *Options) defaults() {
 	if o.Conversations <= 0 {
@@ -56,6 +73,7 @@ type client interface {
 	Close()
 	Status() gm.Status
 	AuthJSON() ([]byte, error)
+	Conversation(ctx context.Context, id string) (model.Conversation, error)
 	Conversations(ctx context.Context, limit int) ([]model.Conversation, error)
 	Messages(ctx context.Context, convID string, limit int, before *model.Cursor) ([]model.Message, error)
 	Contacts(ctx context.Context) ([]model.Contact, error)
@@ -83,8 +101,15 @@ type Syncer struct {
 	contacts     []model.Contact
 	contactsAt   time.Time
 	hook         *hook.Dispatcher
-	replyLog     map[string][]time.Time
+	savedAuth    []byte
+	hidden       map[string]bool      // conversations the filter rejected
+	checked      map[string]time.Time // when old cached conversations were last re-checked
+	elsewhereAt  time.Time
+	reclaimedAt  time.Time
+	reclaimWait  time.Duration
 
+	// storeMu makes "is this chat visible?" and "store it" one step.
+	storeMu sync.Mutex
 	syncing atomic.Bool
 	kick    chan struct{}
 }
@@ -92,11 +117,17 @@ type Syncer struct {
 // New creates a Syncer. Call Load, then Run.
 func New(log, libgmLog zerolog.Logger, sess *session.Store, db *store.Store, opts Options) *Syncer {
 	opts.defaults()
-	return &Syncer{log: log, libgmLog: libgmLog, sess: sess, db: db, opts: opts, kick: make(chan struct{}, 1)}
+	return &Syncer{log: log, libgmLog: libgmLog, sess: sess, db: db, opts: opts, kick: make(chan struct{}, 1),
+		hidden: map[string]bool{}, checked: map[string]time.Time{}}
 }
 
 // Load reads the saved session and prepares the client. No network traffic.
 func (s *Syncer) Load() error {
+	if s.opts.Server {
+		if err := s.db.UseFilter(filter.Version); err != nil {
+			return err
+		}
+	}
 	f, err := s.sess.Load()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -114,29 +145,22 @@ func (s *Syncer) Load() error {
 	s.settings = f.Settings
 	s.pairedAt, s.lastContact, s.contactSaved = f.PairedAt, f.LastContact, f.LastContact
 	auto := f.Settings.Automation
-	if f.Settings.AnyWrite() || auto.Replies.Enabled {
+	if s.opts.Server {
+		// The pairing file's own settings are ignored here: each token has its
+		// own permissions, and there is no box to ask with.
+		s.settings = session.Settings{ConfirmMode: session.ConfirmChat}
+		auto = session.Automation{}
+		s.writer = gm.NewWriter(c, gm.Policy{
+			AllowSend: true, AllowReact: true, AllowNewChats: true,
+			MaxText: ServerMaxText, Visible: filter.Visible, SavedContactsOnly: true,
+		}, nil, s.lookup)
+	} else if f.Settings.AnyWrite() {
 		s.writer = gm.NewWriter(c, gm.Policy{
 			AllowSend:        f.Settings.AllowSend,
 			AllowReact:       f.Settings.AllowReact,
 			AllowAttachments: f.Settings.AllowAttachments,
 			AllowNewChats:    f.Settings.AllowNewChats,
-		}, confirm.New(f.Settings.Mode()))
-	}
-	s.replyLog = f.ReplyLog
-	if s.replyLog == nil {
-		s.replyLog = map[string][]time.Time{}
-	}
-	if auto.Replies.Enabled && strings.TrimSpace(auto.Replies.Signature) != "" {
-		lim := auto.Replies.Limits()
-		s.writer.EnableLabeledReplies(gm.LabeledConfig{
-			Signature:          lim.Signature,
-			MaxChars:           lim.MaxChars,
-			PerChatHour:        lim.PerChatHour,
-			DailyMax:           lim.DailyMax,
-			Window:             time.Duration(lim.WindowMinutes) * time.Minute,
-			Groups:             auto.GroupSet(),
-			GroupsWithContacts: auto.GroupsWithContacts,
-		}, s)
+		}, confirm.New(), s.lookup)
 	}
 	if auto.Hook.Enabled && hook.Validate(auto.Hook.URL) == nil {
 		s.hook = hook.New(hook.Config{
@@ -148,60 +172,8 @@ func (s *Syncer) Load() error {
 	return nil
 }
 
-// --- gm.ReplyLedger, backed by the encrypted session file ---
-
-// ChatRepliesSince returns when labeled replies went to a conversation after t.
-func (s *Syncer) ChatRepliesSince(conversationID string, t time.Time) []time.Time {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	var out []time.Time
-	for _, x := range s.replyLog[conversationID] {
-		if x.After(t) {
-			out = append(out, x)
-		}
-	}
-	return out
-}
-
-// CountSince counts labeled replies sent after t.
-func (s *Syncer) CountSince(t time.Time) int {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	n := 0
-	for _, ts := range s.replyLog {
-		for _, x := range ts {
-			if x.After(t) {
-				n++
-			}
-		}
-	}
-	return n
-}
-
-// Record stores a labeled reply and drops entries older than a day.
-func (s *Syncer) Record(conversationID string, t time.Time) error {
-	s.mu.Lock()
-	s.replyLog[conversationID] = append(s.replyLog[conversationID], t)
-	cutoff := t.Add(-24 * time.Hour)
-	trimmed := map[string][]time.Time{}
-	for id, ts := range s.replyLog {
-		for _, x := range ts {
-			if x.After(cutoff) {
-				trimmed[id] = append(trimmed[id], x)
-			}
-		}
-	}
-	s.replyLog = trimmed
-	snapshot := map[string][]time.Time{}
-	for id, ts := range trimmed {
-		snapshot[id] = append([]time.Time(nil), ts...)
-	}
-	s.mu.Unlock()
-	return s.sess.Update(func(f *session.File) error { f.ReplyLog = snapshot; return nil })
-}
-
 // automationAllows reports whether new texts in a conversation should trigger
-// the hook, by the same rule as labeled replies (gm.AutomationAllowed).
+// the hook: one-on-one chats with saved contacts, and the groups the user chose.
 func (s *Syncer) automationAllows(conversationID string) bool {
 	s.mu.RLock()
 	auto := s.settings.Automation
@@ -210,7 +182,10 @@ func (s *Syncer) automationAllows(conversationID string) bool {
 	if err != nil || !ok {
 		return false
 	}
-	return gm.AutomationAllowed(conv, auto.GroupSet(), auto.GroupsWithContacts) == nil
+	if conv.IsGroup && !auto.GroupsWithContacts {
+		return auto.GroupSet()[conv.ID]
+	}
+	return filter.Visible(conv) || auto.GroupSet()[conv.ID]
 }
 
 // Settings returns the loaded settings.
@@ -239,7 +214,16 @@ func (s *Syncer) Run(ctx context.Context) {
 	if c == nil {
 		return
 	}
-	defer c.Close()
+	// Finish background work before returning: the caller closes the cache next.
+	var bg sync.WaitGroup
+	defer func() {
+		bg.Wait()
+		c.Close()
+		s.saveAuthIfChanged()
+	}()
+	if s.opts.Server {
+		bg.Go(func() { s.keepAuthSaved(ctx) })
+	}
 	backoff := 5 * time.Second
 	for {
 		err := c.Start(ctx)
@@ -256,6 +240,9 @@ func (s *Syncer) Run(ctx context.Context) {
 		if backoff < 10*time.Minute {
 			backoff *= 2
 		}
+		if st := c.Status(); s.opts.Server && (st.LoggedOut || st.Unpaired) {
+			backoff = time.Hour // retrying won't fix this; the user has to sign in
+		}
 	}
 	ticker := time.NewTicker(s.opts.RefreshEvery)
 	defer ticker.Stop()
@@ -271,9 +258,16 @@ func (s *Syncer) Run(ctx context.Context) {
 					s.setSyncErr("reconnect failed: " + err.Error())
 				}
 			}
-			go s.Sync(ctx)
+			if s.opts.Server && (st.ActiveElsewhere && st.Idle || s.reclaimDue(st.ActiveElsewhere, time.Now())) {
+				s.log.Info().Bool("idle", st.Idle).Msg("Making this the active session again")
+				c.Close()
+				if err := c.Start(ctx); err != nil {
+					s.setSyncErr("reconnect failed: " + err.Error())
+				}
+			}
+			bg.Go(func() { s.Sync(ctx) })
 		case <-s.kick:
-			go s.Sync(ctx)
+			bg.Go(func() { s.Sync(ctx) })
 		}
 	}
 }
@@ -307,8 +301,12 @@ func (s *Syncer) Sync(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := s.db.UpsertConversation(conv); err != nil {
+		kept, err := s.keepConversation(conv)
+		if err != nil {
 			s.log.Warn().Err(err).Msg("Cache write failed")
+			continue
+		}
+		if !kept {
 			continue
 		}
 		latest, _ := s.db.LatestMessageTime(conv.ID)
@@ -330,6 +328,7 @@ func (s *Syncer) Sync(ctx context.Context) {
 		fetched++
 		time.Sleep(200 * time.Millisecond) // be gentle with the phone
 	}
+	s.recheckOld(ctx, c, convs)
 	s.mu.Lock()
 	s.lastSync, s.syncErr = time.Now(), ""
 	s.mu.Unlock()
@@ -348,8 +347,10 @@ func (s *Syncer) fetchPages(ctx context.Context, c client, convID string, want i
 		if err != nil {
 			return cursor, err
 		}
-		if err := s.db.UpsertMessages(msgs); err != nil {
+		if kept, err := s.keepMessages(convID, msgs); err != nil {
 			return cursor, err
+		} else if !kept {
+			return cursor, ErrHidden
 		}
 		if len(msgs) == 0 {
 			break
@@ -371,7 +372,7 @@ func (s *Syncer) fetchPages(ctx context.Context, c client, convID string, want i
 
 // Conversation stores a conversation update.
 func (s *Syncer) Conversation(c model.Conversation) {
-	if err := s.db.UpsertConversation(c); err != nil {
+	if _, err := s.keepConversation(c); err != nil {
 		s.log.Warn().Err(err).Msg("Cache write failed")
 	}
 }
@@ -379,8 +380,21 @@ func (s *Syncer) Conversation(c model.Conversation) {
 // Message stores an incoming message and, for a new text from an allowed
 // sender, notifies the hook.
 func (s *Syncer) Message(m model.Message) {
-	if err := s.db.UpsertMessages([]model.Message{m}); err != nil {
+	kept, err := s.keepMessages(m.ConversationID, []model.Message{m})
+	if err != nil {
 		s.log.Warn().Err(err).Msg("Cache write failed")
+	}
+	if !kept {
+		s.mu.RLock()
+		known := s.hidden[m.ConversationID]
+		s.mu.RUnlock()
+		if !known {
+			s.Ready() // a chat we haven't seen yet: sync to find out who it is
+		}
+		return
+	}
+	if s.opts.OnMessage != nil && m.Live && !m.FromMe && !m.System {
+		s.opts.OnMessage(m.ConversationID, m.ID, m.Time)
 	}
 	s.mu.RLock()
 	h := s.hook
@@ -413,7 +427,11 @@ func (s *Syncer) SessionChanged() {
 	}
 	if err := s.sess.Update(func(f *session.File) error { f.Auth = auth; return nil }); err != nil {
 		s.log.Warn().Err(err).Msg("Could not save refreshed session")
+		return
 	}
+	s.mu.Lock()
+	s.savedAuth = auth
+	s.mu.Unlock()
 }
 
 // StatusChanged records connection status and the last contact time.
@@ -438,6 +456,173 @@ func (s *Syncer) StatusChanged(st gm.Status) {
 }
 
 // --- queries used by the MCP tools ---
+
+// ErrHidden is returned for chats the server's filter hides. It reads the same
+// as a chat that does not exist.
+var ErrHidden = errors.New("that conversation does not exist, or gm-reader is not allowed to see it (only chats with saved contacts are visible)")
+
+// keepConversation stores a conversation, or removes it if the filter hides it.
+func (s *Syncer) keepConversation(c model.Conversation) (bool, error) {
+	if !s.opts.Server {
+		return true, s.db.UpsertConversation(c)
+	}
+	s.storeMu.Lock()
+	defer s.storeMu.Unlock()
+	ok := filter.Visible(c)
+	s.mu.Lock()
+	if ok {
+		delete(s.hidden, c.ID)
+	} else {
+		s.hidden[c.ID] = true
+	}
+	s.checked[c.ID] = time.Now()
+	s.mu.Unlock()
+	if !ok {
+		return false, s.db.ForgetChat(c.ID)
+	}
+	return true, s.db.UpsertConversation(c)
+}
+
+// keepMessages stores messages of one conversation if it is visible, with
+// login codes hidden.
+func (s *Syncer) keepMessages(convID string, msgs []model.Message) (bool, error) {
+	if !s.opts.Server {
+		return true, s.db.UpsertMessages(msgs)
+	}
+	s.storeMu.Lock()
+	defer s.storeMu.Unlock()
+	conv, ok, err := s.db.Conversation(convID)
+	if err != nil || !ok || !filter.Visible(conv) {
+		return false, err
+	}
+	for _, m := range msgs {
+		if m.ConversationID != convID {
+			return false, errors.New("the phone returned messages from another conversation")
+		}
+	}
+	return true, s.db.UpsertMessages(filter.Messages(msgs))
+}
+
+// checkVisible decides whether a conversation may be read, asking the phone
+// again when it can so that a deleted contact takes effect at once.
+func (s *Syncer) checkVisible(ctx context.Context, c client, convID string, live bool) error {
+	if live {
+		lctx, cancel := context.WithTimeout(ctx, s.opts.LiveTimeout)
+		conv, err := c.Conversation(lctx, convID)
+		cancel()
+		if errors.Is(err, gm.ErrNoConversation) {
+			_ = s.db.ForgetChat(convID)
+			return ErrHidden
+		}
+		if err == nil {
+			if kept, err := s.keepConversation(conv); err != nil {
+				return err
+			} else if !kept {
+				return ErrHidden
+			}
+			return nil
+		}
+	}
+	if conv, ok, err := s.db.Conversation(convID); err != nil {
+		return err
+	} else if !ok || !filter.Visible(conv) {
+		return ErrHidden
+	}
+	return nil
+}
+
+// recheckOld re-checks a few cached chats that are too old to be in the
+// normal list, so chats whose contact was deleted don't stay searchable.
+func (s *Syncer) recheckOld(ctx context.Context, c client, listed []model.Conversation) {
+	if !s.opts.Server {
+		return
+	}
+	recent := map[string]bool{}
+	for _, conv := range listed {
+		recent[conv.ID] = true
+	}
+	ids, err := s.db.ConversationIDs()
+	if err != nil {
+		return
+	}
+	s.mu.RLock()
+	sort.SliceStable(ids, func(i, j int) bool { return s.checked[ids[i]].Before(s.checked[ids[j]]) })
+	s.mu.RUnlock()
+	n := 0
+	for _, id := range ids {
+		if recent[id] {
+			continue
+		}
+		if n++; n > 5 || ctx.Err() != nil {
+			return
+		}
+		_ = s.checkVisible(ctx, c, id, true)
+	}
+}
+
+// lookup finds a stored message for the approval form.
+func (s *Syncer) lookup(convID, id string) (model.Message, bool) {
+	m, ok, err := s.db.Message(convID, id)
+	return m, ok && err == nil
+}
+
+// reclaimDue reports whether to take the session back from another browser.
+// The wait doubles each time, so a browser in active use is not fought over.
+func (s *Syncer) reclaimDue(elsewhere bool, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !elsewhere {
+		s.elsewhereAt = time.Time{}
+		if now.Sub(s.reclaimedAt) > reclaimMax {
+			s.reclaimWait = 0
+		}
+		return false
+	}
+	if s.elsewhereAt.IsZero() {
+		s.elsewhereAt = now
+	}
+	if s.reclaimWait == 0 {
+		s.reclaimWait = reclaimAfter
+	}
+	if now.Sub(s.elsewhereAt) < s.reclaimWait {
+		return false
+	}
+	s.elsewhereAt, s.reclaimedAt = time.Time{}, now
+	s.reclaimWait = min(s.reclaimWait*2, reclaimMax)
+	return true
+}
+
+// keepAuthSaved saves changed Google cookies within a minute. Otherwise a
+// restart could bring back cookies Google has already replaced.
+func (s *Syncer) keepAuthSaved(ctx context.Context) {
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s.saveAuthIfChanged()
+		}
+	}
+}
+
+func (s *Syncer) saveAuthIfChanged() {
+	c := s.getClient()
+	if !s.opts.Server || c == nil {
+		return
+	}
+	auth, err := c.AuthJSON()
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	same := bytes.Equal(auth, s.savedAuth)
+	s.mu.Unlock()
+	if !same {
+		s.SessionChanged()
+	}
+}
 
 // ErrNotPaired is returned by queries when there is no pairing.
 var ErrNotPaired = errors.New("gm-reader is not paired with a phone yet. The user needs to run `gm-reader pair` on their computer")
@@ -464,7 +649,7 @@ func (s *Syncer) ListConversations(ctx context.Context, limit int, onlyGroups bo
 		cancel()
 		if err == nil {
 			for _, conv := range convs {
-				_ = s.db.UpsertConversation(conv)
+				_, _ = s.keepConversation(conv)
 			}
 		} else {
 			live = false
@@ -480,6 +665,11 @@ func (s *Syncer) ReadMessages(ctx context.Context, convID string, limit int, bef
 	c, live := s.live()
 	if c == nil {
 		return nil, false, ErrNotPaired
+	}
+	if s.opts.Server {
+		if err := s.checkVisible(ctx, c, convID, live); err != nil {
+			return nil, false, err
+		}
 	}
 	if live {
 		var err error
@@ -584,35 +774,22 @@ func onlyDigits(s string) string {
 
 // Report is what pairing_status returns.
 type Report struct {
-	Paired              bool           `json:"paired"`
-	Connected           bool           `json:"connected"`
-	PhoneResponding     bool           `json:"phone_responding"`
-	ActiveElsewhere     bool           `json:"messages_for_web_open_elsewhere"`
-	PairedAt            *time.Time     `json:"paired_at,omitempty"`
-	LastContact         *time.Time     `json:"last_contact_with_phone,omitempty"`
-	LastSync            *time.Time     `json:"last_sync,omitempty"`
-	DaysUntilRepair     *int           `json:"days_until_repair_needed,omitempty"`
-	CachedConversations int            `json:"cached_conversations"`
-	CachedMessages      int            `json:"cached_messages"`
-	CacheMode           string         `json:"cache_mode"`
-	SessionEncrypted    bool           `json:"session_file_encrypted"`
-	WriteActions        []string       `json:"write_actions_enabled"`
-	ConfirmMode         string         `json:"confirmation_mode"`
-	LabeledReplies      *LabeledStatus `json:"labeled_replies,omitempty"`
-	NewTextHook         *HookStatus    `json:"new_text_hook,omitempty"`
-	Warnings            []string       `json:"warnings"`
-}
-
-// LabeledStatus describes labeled replies in pairing_status.
-type LabeledStatus struct {
-	Signature          string   `json:"signature"`
-	MaxChars           int      `json:"max_chars"`
-	PerChatHour        int      `json:"max_replies_per_chat_per_hour"`
-	DailyMax           int      `json:"daily_max"`
-	WindowMinutes      int      `json:"only_answers_messages_newer_than_minutes"`
-	SentLast24h        int      `json:"sent_last_24h"`
-	AllowedGroups      []string `json:"allowed_group_conversation_ids"`
-	GroupsWithContacts bool     `json:"groups_with_a_saved_contact_allowed"`
+	Paired              bool        `json:"paired"`
+	Connected           bool        `json:"connected"`
+	PhoneResponding     bool        `json:"phone_responding"`
+	ActiveElsewhere     bool        `json:"messages_for_web_open_elsewhere"`
+	PairedAt            *time.Time  `json:"paired_at,omitempty"`
+	LastContact         *time.Time  `json:"last_contact_with_phone,omitempty"`
+	LastSync            *time.Time  `json:"last_sync,omitempty"`
+	DaysUntilRepair     *int        `json:"days_until_repair_needed,omitempty"`
+	CachedConversations int         `json:"cached_conversations"`
+	CachedMessages      int         `json:"cached_messages"`
+	CacheMode           string      `json:"cache_mode"`
+	SessionEncrypted    bool        `json:"session_file_encrypted"`
+	WriteActions        []string    `json:"write_actions_enabled"`
+	ConfirmMode         string      `json:"confirmation_mode"`
+	NewTextHook         *HookStatus `json:"new_text_hook,omitempty"`
+	Warnings            []string    `json:"warnings"`
 }
 
 // HookStatus describes the new-text hook in pairing_status.
@@ -627,7 +804,7 @@ func (s *Syncer) StatusReport() Report {
 	s.mu.RLock()
 	r := Report{
 		Paired:           s.paired,
-		SessionEncrypted: secure.Encrypted,
+		SessionEncrypted: secure.Encrypted(),
 		ConfirmMode:      s.settings.Mode(),
 		WriteActions:     []string{},
 		Warnings:         []string{},
@@ -664,19 +841,6 @@ func (s *Syncer) StatusReport() Report {
 		}
 	}
 
-	if w := s.Writer(); w.LabeledReplies() != nil {
-		lim := settings.Automation.Replies.Limits()
-		groups := settings.Automation.Groups
-		if groups == nil {
-			groups = []string{}
-		}
-		r.LabeledReplies = &LabeledStatus{
-			Signature: lim.Signature, MaxChars: lim.MaxChars, PerChatHour: lim.PerChatHour,
-			DailyMax: lim.DailyMax, WindowMinutes: lim.WindowMinutes,
-			SentLast24h: s.CountSince(time.Now().Add(-24 * time.Hour)), AllowedGroups: groups,
-			GroupsWithContacts: settings.Automation.GroupsWithContacts,
-		}
-	}
 	s.mu.RLock()
 	h := s.hook
 	s.mu.RUnlock()
@@ -727,8 +891,30 @@ func (s *Syncer) StatusReport() Report {
 	if st.LastError != "" && st.LastError != syncErr {
 		r.Warnings = append(r.Warnings, st.LastError)
 	}
-	if !secure.Encrypted {
-		r.Warnings = append(r.Warnings, "The session file is not encrypted on this operating system.")
+	if !secure.Encrypted() {
+		r.Warnings = append(r.Warnings, "The session file is not encrypted.")
 	}
 	return r
+}
+
+// Problem names what is wrong with the connection in one word, or returns ""
+// when all is well. It contains nothing private.
+func (s *Syncer) Problem() string {
+	c := s.getClient()
+	if c == nil {
+		return "not-paired"
+	}
+	switch st := c.Status(); {
+	case st.Unpaired:
+		return "pairing-removed"
+	case st.LoggedOut:
+		return "signin-expired"
+	case st.ActiveElsewhere:
+		return "open-elsewhere"
+	case !st.Connected:
+		return "not-connected"
+	case !st.PhoneResponding:
+		return "phone-silent"
+	}
+	return ""
 }

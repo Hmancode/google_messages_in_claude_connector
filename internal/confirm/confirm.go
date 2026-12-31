@@ -13,10 +13,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
-	"unicode/utf8"
-
-	"github.com/Hmancode/google_messages_in_claude_connector/internal/session"
 )
 
 // Timeout is how long the dialog waits before cancelling.
@@ -36,18 +32,8 @@ type Confirmer interface {
 	Confirm(ctx context.Context, r Request) error
 }
 
-// New returns the Confirmer for a confirmation mode.
-func New(mode string) Confirmer {
-	if mode == session.ConfirmClaudeApp {
-		return appApproval{}
-	}
-	return &dialog{}
-}
-
-// appApproval relies on the Claude app's own per-tool approval prompt.
-type appApproval struct{}
-
-func (appApproval) Confirm(context.Context, Request) error { return nil }
+// New returns the confirmation box on this computer.
+func New() Confirmer { return &dialog{} }
 
 type dialog struct{ mu sync.Mutex }
 
@@ -71,33 +57,12 @@ func (d *dialog) Confirm(ctx context.Context, r Request) error {
 	return nil
 }
 
-// Sanitize makes text safe to show in a confirmation box: it removes
-// invisible direction-changing characters that could disguise content,
-// replaces other control characters, and truncates long text.
+// Sanitize makes text safe to show in a confirmation box: hidden characters
+// are shown, and long text is shortened with a note saying so.
 func Sanitize(s string, max int) string {
-	var b strings.Builder
-	count := 0
-	for _, r := range s {
-		if count >= max {
-			rest := utf8.RuneCountInString(s) - count
-			fmt.Fprintf(&b, "… (%d more characters not shown)", rest)
-			break
-		}
-		switch {
-		case r == '\n' || r == '\t':
-			b.WriteRune(r)
-		case isBidiControl(r):
-			b.WriteString("[hidden-char]")
-		case r == 0 || unicode.IsControl(r):
-			b.WriteRune('�')
-		default:
-			b.WriteRune(r)
-		}
-		count++
+	r := []rune(Visible(s))
+	if len(r) <= max {
+		return string(r)
 	}
-	return b.String()
-}
-
-func isBidiControl(r rune) bool {
-	return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) || r == 0x200E || r == 0x200F || r == 0x061C
+	return string(r[:max]) + fmt.Sprintf("… (%d more characters not shown)", len(r)-max)
 }

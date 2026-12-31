@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/rs/zerolog"
 )
@@ -27,16 +28,23 @@ Usage:
   gm-reader setup-claude            Add gm-reader to Claude Desktop (and show the Claude Code command)
   gm-reader serve                   Run the MCP server (Claude starts this for you)
   gm-reader settings                Show or change what Claude is allowed to do
-  gm-reader automation              Labeled replies and the new-text hook (for building an assistant)
+  gm-reader automation              The new-text hook (for building an assistant)
   gm-reader status                  Show pairing and cache status (no network)
   gm-reader forget                  Delete the pairing and cache from this computer
   gm-reader version                 Print the version
+
+Shared server (Linux, see docs/SERVER.md):
+  gm-reader serve --http            Run the always-on server
+  gm-reader token                   Add, change, revoke and list agents' tokens
+  gm-reader log                     Show the action log (never message text)
+  gm-reader backup / restore        Save or bring back tokens, settings and the log
 
 Run "gm-reader <command> -h" for options.
 `
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	privateFiles()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if len(os.Args) < 2 {
 		// Double-clicked: run the guided setup and keep the window open at
@@ -75,6 +83,18 @@ func main() {
 		err = runStatus(args)
 	case "forget":
 		err = runForget(args)
+	case "token":
+		err = runToken(args)
+	case "log":
+		err = runLog(args)
+	case "backup":
+		err = runBackup(args)
+	case "restore":
+		err = runRestore(args)
+	case "note-key-expiry":
+		err = runNoteKeyExpiry(args)
+	case "health":
+		err = runHealth(ctx, args)
 	case "version", "--version", "-v":
 		fmt.Println("gm-reader", version)
 	case "help", "-h", "--help":

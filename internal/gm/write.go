@@ -2,12 +2,19 @@ package gm
 
 // This is the only file allowed to call libgm's write methods (SendMessage,
 // SendReaction, GetOrCreateConversation, UploadMedia). The guard test enforces
-// that. Every function here checks the user's settings first, and message
-// sends, attachments and new chats also require the user to click Yes in the
-// confirmation box before anything leaves the computer.
+// that.
+//
+// Every write has two steps. Prepare looks up the real recipient and content
+// and returns a Plan to show to the user; it changes nothing. Perform does it
+// all again and refuses if anything differs from the plan the user approved.
+// Who asks the user depends on the caller: Do uses the confirmation box on
+// this computer, and package mcpserver uses a form in the chat.
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"mime"
@@ -15,10 +22,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
-	"sync"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -28,12 +34,19 @@ import (
 	"github.com/Hmancode/google_messages_in_claude_connector/internal/model"
 )
 
-// Policy is which write actions the user turned on.
+// Policy is which write actions the user turned on, and their limits.
 type Policy struct {
 	AllowSend        bool
 	AllowReact       bool
 	AllowAttachments bool
 	AllowNewChats    bool
+	// MaxText is the longest text allowed, in characters (0: MaxTextRunes).
+	MaxText int
+	// Visible, if set, limits writes to conversations it accepts. Others are
+	// reported as not existing.
+	Visible func(model.Conversation) bool
+	// SavedContactsOnly limits new chats to numbers saved in the phone's contacts.
+	SavedContactsOnly bool
 }
 
 // Limits.
@@ -41,6 +54,7 @@ const (
 	MaxTextRunes      = 8000
 	MaxAttachmentSize = 100 << 20 // 100 MB
 	MaxNewChatMembers = 20
+	performTimeout    = 60 * time.Second
 )
 
 // ErrNotAllowed means the user has not turned this action on.
@@ -50,28 +64,179 @@ func (e ErrNotAllowed) Error() string {
 	return fmt.Sprintf("%s is turned off. The user can turn it on by running `gm-reader settings --allow %s` on their computer and restarting Claude", e.Action, e.Setting)
 }
 
+// ErrChanged means the recipient or content is no longer what was approved.
+var ErrChanged = errors.New("the chat or message changed since the user was asked, so nothing was sent. Ask again if they still want it")
+
+// ErrUnknown wraps failures where the phone may have acted anyway.
+var ErrUnknown = errors.New("it is unknown whether this went through. Do NOT try again. Ask the user to check Google Messages on their phone")
+
+// Kind is a type of write action.
+type Kind string
+
+// The write actions.
+const (
+	KindMessage Kind = "message"
+	KindReact   Kind = "reaction"
+	KindChat    Kind = "new chat"
+	KindFile    Kind = "file"
+)
+
+// Action is one requested write, exactly as the caller asked for it.
+type Action struct {
+	Kind           Kind     `json:"kind"`
+	ConversationID string   `json:"conversation_id,omitempty"`
+	Text           string   `json:"text,omitempty"` // message, first message or caption
+	ReplyTo        string   `json:"reply_to,omitempty"`
+	MessageID      string   `json:"message_id,omitempty"`
+	Emoji          string   `json:"emoji,omitempty"`
+	Remove         bool     `json:"remove,omitempty"`
+	Numbers        []string `json:"numbers,omitempty"`
+	GroupName      string   `json:"group_name,omitempty"`
+	Path           string   `json:"path,omitempty"`
+}
+
+// Plan is what an Action will really do, for showing to the user.
+type Plan struct {
+	Action Action
+	Title  string // e.g. "send a message"
+	Fields []confirm.Field
+	// Fingerprint covers the action, the recipients and everything shown.
+	Fingerprint string
+
+	conv    *gmproto.Conversation
+	numbers []string
+	file    []byte
+	mime    string
+}
+
+// Result reports a completed write.
+type Result struct {
+	ConversationID string              `json:"conversation_id"`
+	Status         string              `json:"status"`
+	Conversation   *model.Conversation `json:"-"`
+}
+
 // Writer performs write actions.
 type Writer struct {
 	c       *Client
 	policy  Policy
 	confirm confirm.Confirmer
-
-	labeledMu sync.Mutex
-	labeled   *LabeledConfig
-	ledger    ReplyLedger
-	now       func() time.Time
+	lookup  func(convID, messageID string) (model.Message, bool)
 }
 
-// NewWriter returns a Writer bound to a client, policy and confirmer.
-func NewWriter(c *Client, p Policy, cf confirm.Confirmer) *Writer {
-	return &Writer{c: c, policy: p, confirm: cf, now: time.Now}
+// NewWriter returns a Writer bound to a client, policy and confirmer. lookup
+// finds a message gm-reader has already read, to show what is being answered
+// or reacted to.
+func NewWriter(c *Client, p Policy, cf confirm.Confirmer, lookup func(convID, messageID string) (model.Message, bool)) *Writer {
+	return &Writer{c: c, policy: p, confirm: cf, lookup: lookup}
 }
 
-// SendResult reports a sent message.
-type SendResult struct {
-	ConversationID string `json:"conversation_id"`
-	Status         string `json:"status"`
+func (w *Writer) allowed(a Action) error {
+	switch a.Kind {
+	case KindMessage:
+		if !w.policy.AllowSend {
+			return ErrNotAllowed{"Sending messages", "send"}
+		}
+	case KindReact:
+		if !w.policy.AllowReact {
+			return ErrNotAllowed{"Reacting to messages", "react"}
+		}
+	case KindChat:
+		if !w.policy.AllowNewChats {
+			return ErrNotAllowed{"Starting new chats", "new-chats"}
+		}
+		if a.Text != "" && !w.policy.AllowSend {
+			return ErrNotAllowed{"Sending messages (needed for a first message)", "send"}
+		}
+	case KindFile:
+		if !w.policy.AllowAttachments {
+			return ErrNotAllowed{"Sending attachments", "attachments"}
+		}
+		if a.Text != "" && !w.policy.AllowSend {
+			return ErrNotAllowed{"Sending messages (needed for a caption)", "send"}
+		}
+	default:
+		return fmt.Errorf("unknown action %q", a.Kind)
+	}
+	return nil
 }
+
+// Prepare checks an action and works out exactly what it would do. It sends
+// nothing.
+func (w *Writer) Prepare(ctx context.Context, a Action) (*Plan, error) {
+	if err := w.allowed(a); err != nil {
+		return nil, err
+	}
+	var p *Plan
+	var err error
+	switch a.Kind {
+	case KindMessage:
+		p, err = w.planMessage(ctx, a)
+	case KindReact:
+		p, err = w.planReact(ctx, a)
+	case KindChat:
+		p, err = w.planChat(ctx, a)
+	case KindFile:
+		p, err = w.planFile(ctx, a)
+	}
+	if err != nil {
+		return nil, err
+	}
+	p.Action = a
+	sum := sha256.Sum256(p.file)
+	b, err := json.Marshal([]any{a, p.Title, p.Fields, p.conv.GetConversationID(), p.numbers, sum[:]})
+	if err != nil {
+		return nil, err
+	}
+	fp := sha256.Sum256(b)
+	p.Fingerprint = hex.EncodeToString(fp[:])
+	return p, nil
+}
+
+// Perform carries out an action the user approved. fingerprint is from the
+// Plan they were shown; if the action would now do anything else, it fails
+// with ErrChanged.
+func (w *Writer) Perform(ctx context.Context, a Action, fingerprint string) (Result, error) {
+	// Once approved, finish even if the caller hangs up, so the result is known.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), performTimeout)
+	defer cancel()
+	p, err := w.Prepare(ctx, a)
+	if err != nil {
+		return Result{}, err
+	}
+	if fingerprint == "" || p.Fingerprint != fingerprint {
+		return Result{}, ErrChanged
+	}
+	switch a.Kind {
+	case KindMessage:
+		return w.send(ctx, p.conv, []*gmproto.MessageInfo{textInfo(a.Text)}, a.ReplyTo)
+	case KindReact:
+		return w.react(ctx, p)
+	case KindChat:
+		return w.startChat(ctx, p)
+	case KindFile:
+		return w.sendFile(ctx, p)
+	}
+	return Result{}, fmt.Errorf("unknown action %q", a.Kind)
+}
+
+// Do prepares an action, asks with the confirmation box on this computer, and
+// performs it if the user clicks Yes.
+func (w *Writer) Do(ctx context.Context, a Action) (Result, error) {
+	p, err := w.Prepare(ctx, a)
+	if err != nil {
+		return Result{}, err
+	}
+	if w.confirm == nil {
+		return Result{}, errors.New("there is no way to ask the user on this computer, so nothing was sent")
+	}
+	if err := w.confirm.Confirm(ctx, confirm.Request{Action: p.Title, Details: confirm.Lines(p.Fields)}); err != nil {
+		return Result{}, err
+	}
+	return w.Perform(ctx, a, p.Fingerprint)
+}
+
+// --- planning ----------------------------------------------------------------
 
 func (w *Writer) sendable(ctx context.Context, convID string) (*gmproto.Conversation, model.Conversation, error) {
 	if convID == "" {
@@ -81,13 +246,279 @@ func (w *Writer) sendable(ctx context.Context, convID string) (*gmproto.Conversa
 	if err != nil {
 		return nil, model.Conversation{}, fmt.Errorf("could not look up that conversation: %w", err)
 	}
+	missing := fmt.Errorf("conversation %q does not exist; use list_conversations, or start_chat for a new one", convID)
 	if conv.GetConversationID() == "" {
-		return nil, model.Conversation{}, fmt.Errorf("conversation %q does not exist; use list_conversations, or start_chat for a new one", convID)
+		return nil, model.Conversation{}, missing
+	}
+	m := w.c.noteConversation(conv)
+	if w.policy.Visible != nil && !w.policy.Visible(m) {
+		return nil, model.Conversation{}, missing
 	}
 	if conv.GetReadOnly() {
 		return nil, model.Conversation{}, errors.New("this conversation is read-only on the phone")
 	}
-	return conv, w.c.noteConversation(conv), nil
+	return conv, m, nil
+}
+
+// recipients lists who is in a chat. Numbers come first because other people
+// can choose group and profile names.
+func recipients(m model.Conversation) []confirm.Field {
+	var people []string
+	for _, p := range m.Participants {
+		if p.IsMe {
+			continue
+		}
+		s := confirm.Name(p.Name)
+		if p.Phone != "" && p.Phone != p.Name {
+			s = confirm.Name(p.Phone) + " (" + s + ")"
+		}
+		people = append(people, s)
+	}
+	if m.IsGroup {
+		return []confirm.Field{
+			{Label: fmt.Sprintf("To a group of %d", len(people)), Value: strings.Join(people, ", ")},
+			{Label: "Group name", Value: confirm.Name(m.Name)},
+		}
+	}
+	return []confirm.Field{{Label: "To", Value: strings.Join(people, ", ")}}
+}
+
+func (w *Writer) checkText(text string) error {
+	if strings.TrimSpace(text) == "" {
+		return errors.New("text is empty")
+	}
+	limit := w.policy.MaxText
+	if limit <= 0 {
+		limit = MaxTextRunes
+	}
+	if !utf8.ValidString(text) {
+		return errors.New("text is not valid UTF-8")
+	}
+	if utf8.RuneCountInString(text) > limit {
+		return fmt.Errorf("text is longer than %d characters", limit)
+	}
+	return nil
+}
+
+func textField(label, text string) confirm.Field {
+	return confirm.Field{Label: fmt.Sprintf("%s (%d characters)", label, utf8.RuneCountInString(text)), Value: text}
+}
+
+// quoted describes an existing message. It goes last, since someone else may
+// have written it.
+func (w *Writer) quoted(convID, id, label string) (confirm.Field, error) {
+	if w.lookup != nil {
+		if m, ok := w.lookup(convID, id); ok && m.ConversationID == convID && !m.System {
+			text := m.Text
+			if text == "" && len(m.Attachments) > 0 {
+				text = "[" + m.Attachments[0].Type + "]"
+			}
+			if r := []rune(text); len(r) > 300 {
+				text = string(r[:300]) + "…"
+			}
+			return confirm.Field{Label: label + " " + confirm.Name(m.SenderName), Value: text}, nil
+		}
+	}
+	return confirm.Field{}, errors.New("that message was not found in this chat; use read_messages first and copy its message_id")
+}
+
+func (w *Writer) planMessage(ctx context.Context, a Action) (*Plan, error) {
+	if err := w.checkText(a.Text); err != nil {
+		return nil, err
+	}
+	conv, m, err := w.sendable(ctx, a.ConversationID)
+	if err != nil {
+		return nil, err
+	}
+	fields := append(recipients(m), textField("Message", a.Text))
+	if a.ReplyTo != "" {
+		q, err := w.quoted(a.ConversationID, a.ReplyTo, "As a reply to a message from")
+		if err != nil {
+			return nil, err
+		}
+		fields = append(fields, q)
+	}
+	return &Plan{Title: "send a message", Fields: fields, conv: conv}, nil
+}
+
+func (w *Writer) planReact(ctx context.Context, a Action) (*Plan, error) {
+	if e := strings.TrimSpace(a.Emoji); e == "" || e != a.Emoji || utf8.RuneCountInString(e) > 16 {
+		return nil, errors.New("emoji must be a single emoji")
+	}
+	for _, r := range a.Emoji {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == ' ' {
+			return nil, errors.New("emoji must be a single emoji, not text")
+		}
+	}
+	if a.MessageID == "" {
+		return nil, errors.New("message_id is required")
+	}
+	conv, m, err := w.sendable(ctx, a.ConversationID)
+	if err != nil {
+		return nil, err
+	}
+	q, err := w.quoted(a.ConversationID, a.MessageID, "On a message from")
+	if err != nil {
+		return nil, err
+	}
+	title, label := "add a reaction", "Add"
+	if a.Remove {
+		title, label = "remove a reaction", "Remove"
+	}
+	fields := append([]confirm.Field{{Label: label, Value: a.Emoji}}, recipients(m)...)
+	return &Plan{Title: title, Fields: append(fields, q), conv: conv}, nil
+}
+
+var phoneChars = regexp.MustCompile(`[\s().\-]`)
+var phoneOK = regexp.MustCompile(`^\+?[0-9]{3,15}$`)
+
+// NormalizePhone strips formatting and checks the result looks like a number.
+func NormalizePhone(s string) (string, error) {
+	n := phoneChars.ReplaceAllString(strings.TrimSpace(s), "")
+	if !phoneOK.MatchString(n) {
+		return "", fmt.Errorf("%q is not a phone number", s)
+	}
+	return n, nil
+}
+
+// samePhone compares numbers that may or may not carry a country code.
+func samePhone(a, b string) bool {
+	na, errA := NormalizePhone(a)
+	nb, errB := NormalizePhone(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	if na == nb {
+		return true
+	}
+	if strings.HasPrefix(na, "+") && strings.HasPrefix(nb, "+") {
+		return false
+	}
+	na, nb = strings.TrimPrefix(na, "+"), strings.TrimPrefix(nb, "+")
+	return na == nb || (len(na) >= 10 && len(nb) >= 10 && na[len(na)-10:] == nb[len(nb)-10:])
+}
+
+func (w *Writer) planChat(ctx context.Context, a Action) (*Plan, error) {
+	if a.Text != "" {
+		if err := w.checkText(a.Text); err != nil {
+			return nil, err
+		}
+	}
+	if len(a.Numbers) == 0 || len(a.Numbers) > MaxNewChatMembers {
+		return nil, fmt.Errorf("give between 1 and %d phone numbers", MaxNewChatMembers)
+	}
+	contacts, err := w.c.Contacts(ctx)
+	if err != nil && w.policy.SavedContactsOnly {
+		return nil, fmt.Errorf("could not check the phone's contacts: %w", err)
+	}
+	var clean, people []string
+	for _, n := range a.Numbers {
+		p, err := NormalizePhone(n)
+		if err != nil {
+			return nil, err
+		}
+		name := ""
+		for _, c := range contacts {
+			num := c.Number
+			if num == "" {
+				num = c.Phone
+			}
+			if samePhone(num, p) {
+				name = c.Name
+				if saved, err := NormalizePhone(num); err == nil {
+					p = saved // send to the saved number, not the one the model typed
+				}
+				break
+			}
+		}
+		if name == "" && w.policy.SavedContactsOnly {
+			return nil, fmt.Errorf("%s is not saved in the phone's contacts, so gm-reader won't start a chat with it", p)
+		}
+		if slices.ContainsFunc(clean, func(x string) bool { return samePhone(x, p) }) {
+			continue
+		}
+		clean = append(clean, p)
+		if name != "" {
+			people = append(people, p+" ("+confirm.Name(name)+")")
+		} else {
+			people = append(people, p+" (not in your contacts)")
+		}
+	}
+	if a.GroupName != "" && len(clean) < 2 {
+		return nil, errors.New("a group name needs at least two phone numbers")
+	}
+	if utf8.RuneCountInString(a.GroupName) > 100 {
+		return nil, errors.New("group name is too long")
+	}
+	label := "With"
+	if len(clean) > 1 {
+		label = fmt.Sprintf("New group with %d people, who may all be notified", len(clean))
+	}
+	fields := []confirm.Field{{Label: label, Value: strings.Join(people, ", ")}}
+	if a.GroupName != "" {
+		fields = append(fields, confirm.Field{Label: "Group name", Value: a.GroupName})
+	}
+	if a.Text != "" {
+		fields = append(fields, textField("First message", a.Text))
+	} else {
+		fields = append(fields, confirm.Field{Label: "First message", Value: "none"})
+	}
+	return &Plan{Title: "start a new chat", Fields: fields, numbers: clean}, nil
+}
+
+func detectMime(path string, data []byte) string {
+	t := mime.TypeByExtension(strings.ToLower(filepath.Ext(path)))
+	if t == "" {
+		t = http.DetectContentType(data)
+	}
+	if i := strings.IndexByte(t, ';'); i > 0 {
+		t = t[:i]
+	}
+	return t
+}
+
+func (w *Writer) planFile(ctx context.Context, a Action) (*Plan, error) {
+	if a.Text != "" {
+		if err := w.checkText(a.Text); err != nil {
+			return nil, err
+		}
+	}
+	abs, err := filepath.Abs(a.Path)
+	if err != nil {
+		return nil, err
+	}
+	st, err := os.Stat(abs)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read that file: %w", err)
+	}
+	if !st.Mode().IsRegular() {
+		return nil, errors.New("that path is not a regular file")
+	}
+	if st.Size() == 0 || st.Size() > MaxAttachmentSize {
+		return nil, fmt.Errorf("file must be between 1 byte and %d MB", MaxAttachmentSize>>20)
+	}
+	conv, m, err := w.sendable(ctx, a.ConversationID)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(abs)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read that file: %w", err)
+	}
+	mt := detectMime(abs, data)
+	fields := append(recipients(m),
+		confirm.Field{Label: "File", Value: abs},
+		confirm.Field{Label: "Size", Value: fmt.Sprintf("%.1f MB (%s)", float64(len(data))/(1<<20), mt)})
+	if a.Text != "" {
+		fields = append(fields, textField("Caption", a.Text))
+	}
+	return &Plan{Title: "send a file", Fields: fields, conv: conv, file: data, mime: mt}, nil
+}
+
+// --- performing --------------------------------------------------------------
+
+func textInfo(text string) *gmproto.MessageInfo {
+	return &gmproto.MessageInfo{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: text}}}
 }
 
 func (w *Writer) simFor(conv *gmproto.Conversation) *gmproto.SIMPayload {
@@ -100,21 +531,7 @@ func (w *Writer) simFor(conv *gmproto.Conversation) *gmproto.SIMPayload {
 	return conv.GetSimCard().GetSIMData().GetSIMPayload()
 }
 
-func describeConversation(m model.Conversation) string {
-	var names []string
-	for _, p := range m.Participants {
-		if !p.IsMe {
-			s := p.Name
-			if p.Phone != "" && p.Phone != p.Name {
-				s += " " + p.Phone
-			}
-			names = append(names, s)
-		}
-	}
-	return fmt.Sprintf("To: %s\nPeople: %s", m.Name, strings.Join(names, ", "))
-}
-
-func (w *Writer) send(ctx context.Context, conv *gmproto.Conversation, infos []*gmproto.MessageInfo, replyTo string) (SendResult, error) {
+func (w *Writer) send(ctx context.Context, conv *gmproto.Conversation, infos []*gmproto.MessageInfo, replyTo string) (Result, error) {
 	tmpID := uuid.NewString()
 	req := &gmproto.SendMessageRequest{
 		ConversationID: conv.GetConversationID(),
@@ -133,416 +550,90 @@ func (w *Writer) send(ctx context.Context, conv *gmproto.Conversation, infos []*
 	}
 	resp, err := w.c.api.SendMessage(ctx, req)
 	if err != nil {
-		return SendResult{}, fmt.Errorf("sending failed: %w", err)
+		return Result{}, fmt.Errorf("%w (%v)", ErrUnknown, err)
 	}
 	if resp.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
-		return SendResult{}, fmt.Errorf("the phone rejected the message (status %s)", resp.GetStatus())
+		return Result{}, fmt.Errorf("the phone rejected the message (status %s)", resp.GetStatus())
 	}
-	return SendResult{ConversationID: conv.GetConversationID(), Status: "sent to phone"}, nil
+	return Result{ConversationID: conv.GetConversationID(), Status: "sent to phone"}, nil
 }
 
-func checkText(text string) error {
-	if strings.TrimSpace(text) == "" {
-		return errors.New("text is empty")
-	}
-	if utf8.RuneCountInString(text) > MaxTextRunes {
-		return fmt.Errorf("text is longer than %d characters", MaxTextRunes)
-	}
-	return nil
-}
-
-// SendText sends a text message to an existing conversation.
-func (w *Writer) SendText(ctx context.Context, convID, text, replyTo string) (SendResult, error) {
-	if !w.policy.AllowSend {
-		return SendResult{}, ErrNotAllowed{"Sending messages", "send"}
-	}
-	if err := checkText(text); err != nil {
-		return SendResult{}, err
-	}
-	conv, m, err := w.sendable(ctx, convID)
-	if err != nil {
-		return SendResult{}, err
-	}
-	details := describeConversation(m) + "\n\nMessage:\n" + text
-	if replyTo != "" {
-		details += "\n\n(as a reply to an earlier message)"
-	}
-	if err := w.confirm.Confirm(ctx, confirm.Request{Action: "send a message", Details: details}); err != nil {
-		return SendResult{}, err
-	}
-	return w.send(ctx, conv, []*gmproto.MessageInfo{{
-		Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: text}},
-	}}, replyTo)
-}
-
-func detectMime(path string, data []byte) string {
-	if t := mime.TypeByExtension(strings.ToLower(filepath.Ext(path))); t != "" {
-		if i := strings.IndexByte(t, ';'); i > 0 {
-			t = t[:i]
-		}
-		return t
-	}
-	t := http.DetectContentType(data)
-	if i := strings.IndexByte(t, ';'); i > 0 {
-		t = t[:i]
-	}
-	return t
-}
-
-// SendFile sends a file from this computer as an attachment.
-func (w *Writer) SendFile(ctx context.Context, convID, path, caption string) (SendResult, error) {
-	if !w.policy.AllowAttachments {
-		return SendResult{}, ErrNotAllowed{"Sending attachments", "attachments"}
-	}
-	if caption != "" {
-		if !w.policy.AllowSend {
-			return SendResult{}, ErrNotAllowed{"Sending messages (needed for a caption)", "send"}
-		}
-		if err := checkText(caption); err != nil {
-			return SendResult{}, err
-		}
-	}
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return SendResult{}, err
-	}
-	st, err := os.Stat(abs)
-	if err != nil {
-		return SendResult{}, fmt.Errorf("cannot read that file: %w", err)
-	}
-	if !st.Mode().IsRegular() {
-		return SendResult{}, errors.New("that path is not a regular file")
-	}
-	if st.Size() == 0 || st.Size() > MaxAttachmentSize {
-		return SendResult{}, fmt.Errorf("file must be between 1 byte and %d MB", MaxAttachmentSize>>20)
-	}
-	conv, m, err := w.sendable(ctx, convID)
-	if err != nil {
-		return SendResult{}, err
-	}
-	data, err := os.ReadFile(abs)
-	if err != nil {
-		return SendResult{}, fmt.Errorf("cannot read that file: %w", err)
-	}
-	mt := detectMime(abs, data)
-	details := fmt.Sprintf("%s\n\nFile: %s\nSize: %.1f MB (%s)\nFull path: %s",
-		describeConversation(m), filepath.Base(abs), float64(st.Size())/(1<<20), mt, abs)
-	if caption != "" {
-		details += "\n\nCaption:\n" + caption
-	}
-	if err := w.confirm.Confirm(ctx, confirm.Request{Action: "send a file", Details: details}); err != nil {
-		return SendResult{}, err
-	}
-	media, err := w.c.api.UploadMedia(ctx, data, filepath.Base(abs), mt)
-	if err != nil {
-		return SendResult{}, fmt.Errorf("upload failed: %w", err)
-	}
-	infos := []*gmproto.MessageInfo{{Data: &gmproto.MessageInfo_MediaContent{MediaContent: media}}}
-	if caption != "" {
-		infos = append(infos, &gmproto.MessageInfo{
-			Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: caption}},
-		})
-	}
-	return w.send(ctx, conv, infos, "")
-}
-
-// React adds or removes an emoji reaction on a message. Reactions are
-// low-risk and reversible, so they do not show the confirmation box; the
-// Claude app's own approval prompt still applies.
-func (w *Writer) React(ctx context.Context, convID, messageID, emoji string, remove bool) error {
-	if !w.policy.AllowReact {
-		return ErrNotAllowed{"Reacting to messages", "react"}
-	}
-	emoji = strings.TrimSpace(emoji)
-	if emoji == "" || utf8.RuneCountInString(emoji) > 16 {
-		return errors.New("emoji must be a single emoji")
-	}
-	if messageID == "" {
-		return errors.New("message_id is required")
-	}
-	conv, _, err := w.sendable(ctx, convID)
-	if err != nil {
-		return err
-	}
-	action := gmproto.SendReactionRequest_ADD
-	if remove {
-		action = gmproto.SendReactionRequest_REMOVE
+func (w *Writer) react(ctx context.Context, p *Plan) (Result, error) {
+	action, status := gmproto.SendReactionRequest_ADD, "reaction added"
+	if p.Action.Remove {
+		action, status = gmproto.SendReactionRequest_REMOVE, "reaction removed"
 	}
 	resp, err := w.c.api.SendReaction(ctx, &gmproto.SendReactionRequest{
-		MessageID:    messageID,
-		ReactionData: gmproto.MakeReactionData(emoji),
+		MessageID:    p.Action.MessageID,
+		ReactionData: gmproto.MakeReactionData(p.Action.Emoji),
 		Action:       action,
-		SIMPayload:   w.simFor(conv),
+		SIMPayload:   w.simFor(p.conv),
 	})
 	if err != nil {
-		return fmt.Errorf("reaction failed: %w", err)
+		return Result{}, fmt.Errorf("%w (%v)", ErrUnknown, err)
 	}
 	if !resp.GetSuccess() {
-		return errors.New("the phone rejected the reaction")
+		return Result{}, errors.New("the phone rejected the reaction")
 	}
-	return nil
+	return Result{ConversationID: p.conv.GetConversationID(), Status: status}, nil
 }
 
-var phoneChars = regexp.MustCompile(`[\s().\-]`)
-var phoneOK = regexp.MustCompile(`^\+?[0-9]{3,15}$`)
-
-// NormalizePhone strips formatting and checks the result looks like a number.
-func NormalizePhone(s string) (string, error) {
-	n := phoneChars.ReplaceAllString(strings.TrimSpace(s), "")
-	if !phoneOK.MatchString(n) {
-		return "", fmt.Errorf("%q is not a phone number", s)
+func (w *Writer) startChat(ctx context.Context, p *Plan) (Result, error) {
+	req := &gmproto.GetOrCreateConversationRequest{Numbers: make([]*gmproto.ContactNumber, len(p.numbers))}
+	for i, n := range p.numbers {
+		req.Numbers[i] = &gmproto.ContactNumber{MysteriousInt: 2, Number: n, Number2: n}
 	}
-	return n, nil
-}
-
-// StartChat creates (or finds) a conversation with the given numbers and
-// optionally sends a first message. One confirmation covers both.
-func (w *Writer) StartChat(ctx context.Context, numbers []string, groupName, firstMessage string) (model.Conversation, *SendResult, error) {
-	if !w.policy.AllowNewChats {
-		return model.Conversation{}, nil, ErrNotAllowed{"Starting new chats", "new-chats"}
-	}
-	if firstMessage != "" {
-		if !w.policy.AllowSend {
-			return model.Conversation{}, nil, ErrNotAllowed{"Sending messages (needed for a first message)", "send"}
-		}
-		if err := checkText(firstMessage); err != nil {
-			return model.Conversation{}, nil, err
-		}
-	}
-	if len(numbers) == 0 || len(numbers) > MaxNewChatMembers {
-		return model.Conversation{}, nil, fmt.Errorf("give between 1 and %d phone numbers", MaxNewChatMembers)
-	}
-	clean := make([]string, 0, len(numbers))
-	seen := map[string]bool{}
-	for _, n := range numbers {
-		p, err := NormalizePhone(n)
-		if err != nil {
-			return model.Conversation{}, nil, err
-		}
-		if !seen[p] {
-			seen[p] = true
-			clean = append(clean, p)
-		}
-	}
-	if groupName != "" && len(clean) < 2 {
-		return model.Conversation{}, nil, errors.New("a group name needs at least two phone numbers")
-	}
-	details := "With: " + strings.Join(clean, ", ")
-	if len(clean) > 1 {
-		details += "\n(This creates a group chat. Everyone listed may be notified.)"
-	}
-	if groupName != "" {
-		details += "\nGroup name: " + groupName
-	}
-	if firstMessage != "" {
-		details += "\n\nFirst message:\n" + firstMessage
-	}
-	if err := w.confirm.Confirm(ctx, confirm.Request{Action: "start a new chat", Details: details}); err != nil {
-		return model.Conversation{}, nil, err
-	}
-	req := &gmproto.GetOrCreateConversationRequest{Numbers: make([]*gmproto.ContactNumber, len(clean))}
-	for i, p := range clean {
-		req.Numbers[i] = &gmproto.ContactNumber{MysteriousInt: 2, Number: p, Number2: p}
-	}
-	if groupName != "" {
-		req.RCSGroupName = &groupName
+	if p.Action.GroupName != "" {
+		req.RCSGroupName = &p.Action.GroupName
 	}
 	resp, err := w.c.api.GetOrCreateConversation(ctx, req)
 	if err != nil {
-		return model.Conversation{}, nil, fmt.Errorf("could not start the chat: %w", err)
+		return Result{}, fmt.Errorf("%w (%v)", ErrUnknown, err)
 	}
 	conv := resp.GetConversation()
 	if conv.GetConversationID() == "" {
-		return model.Conversation{}, nil, fmt.Errorf("Google Messages couldn't start the chat (status %s)", resp.GetStatus())
+		return Result{}, fmt.Errorf("Google Messages couldn't start the chat (status %s)", resp.GetStatus())
 	}
 	m := w.c.noteConversation(conv)
-	if firstMessage == "" {
-		return m, nil, nil
+	res := Result{ConversationID: m.ID, Status: "chat ready, no message sent", Conversation: &m}
+	if p.Action.Text == "" {
+		return res, nil
 	}
-	res, err := w.send(ctx, conv, []*gmproto.MessageInfo{{
-		Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: firstMessage}},
-	}}, "")
+	if !samePeople(m, p.numbers) {
+		return res, errors.New("the chat that opened does not have exactly the approved people, so the first message was NOT sent. Ask the user to check Google Messages on their phone")
+	}
+	sent, err := w.send(ctx, conv, []*gmproto.MessageInfo{textInfo(p.Action.Text)}, "")
 	if err != nil {
-		return m, nil, fmt.Errorf("chat was created but the first message failed: %w", err)
+		return res, fmt.Errorf("the chat was created, but for the first message: %w", err)
 	}
-	return m, &res, nil
+	res.Status = "chat ready, first message " + sent.Status
+	return res, nil
 }
 
-// --- Labeled replies ---------------------------------------------------------
-//
-// A labeled reply is a short message sent WITHOUT the confirmation box, for
-// building an assistant that answers simple texts. Because no human approves
-// each one, every limit below is enforced here in code, not left to the model:
-//   - the configured signature is always appended, so recipients can tell;
-//   - only one-on-one chats with saved contacts, group chats on the allowed list,
-//     and (if turned on) group chats that include at least one saved contact;
-//   - only as an answer: the newest message must be theirs and recent;
-//   - short, with no links, email addresses or long numbers (blocks leaking
-//     verification codes, phone numbers or addresses);
-//   - at most a set number per chat in any hour, and a daily cap across all chats.
-
-// LabeledConfig is the policy for labeled replies.
-type LabeledConfig struct {
-	Signature          string
-	MaxChars           int
-	PerChatHour        int // labeled replies allowed per chat in any 60 minutes
-	DailyMax           int
-	Window             time.Duration
-	Groups             map[string]bool
-	GroupsWithContacts bool // also allow group chats that include a saved contact
-}
-
-// ReplyLedger remembers when labeled replies were sent, for the rate limits.
-type ReplyLedger interface {
-	ChatRepliesSince(conversationID string, t time.Time) []time.Time
-	CountSince(t time.Time) int
-	Record(conversationID string, t time.Time) error
-}
-
-// AutomationAllowed reports whether automation (labeled replies and the
-// new-text hook) may act in a conversation: a one-on-one chat with a saved
-// contact, a group chat on the allowed list, or, if groupsWithContacts is set,
-// a group chat that includes at least one saved contact. It returns nil when
-// allowed and an error saying why not otherwise.
-func AutomationAllowed(conv model.Conversation, groups map[string]bool, groupsWithContacts bool) error {
-	var others []model.Participant
-	contacts := 0
-	for _, p := range conv.Participants {
+// samePeople reports whether a conversation has exactly the given numbers.
+func samePeople(m model.Conversation, numbers []string) bool {
+	left := slices.Clone(numbers)
+	for _, p := range m.Participants {
 		if p.IsMe {
 			continue
 		}
-		others = append(others, p)
-		if p.IsContact {
-			contacts++
+		i := slices.IndexFunc(left, func(n string) bool { return samePhone(n, p.Phone) })
+		if i < 0 {
+			return false
 		}
+		left = slices.Delete(left, i, i+1)
 	}
-	if conv.IsGroup {
-		switch {
-		case groups[conv.ID]:
-			return nil
-		case groupsWithContacts && contacts > 0:
-			return nil
-		case groupsWithContacts:
-			return errors.New("this group chat has no one saved in the phone's contacts, so labeled replies aren't allowed")
-		default:
-			return errors.New("this group chat is not on the list of chats allowed for labeled replies")
-		}
-	}
-	if len(others) != 1 || contacts != 1 {
-		return errors.New("labeled replies only go to people saved in the phone's contacts")
-	}
-	return nil
+	return len(left) == 0
 }
 
-// EnableLabeledReplies turns on labeled replies with the given policy.
-func (w *Writer) EnableLabeledReplies(cfg LabeledConfig, ledger ReplyLedger) {
-	w.labeled, w.ledger = &cfg, ledger
-}
-
-// LabeledReplies returns the active policy, or nil when labeled replies are off.
-func (w *Writer) LabeledReplies() *LabeledConfig {
-	if w == nil {
-		return nil
-	}
-	return w.labeled
-}
-
-var (
-	linkRe   = regexp.MustCompile(`(?i)(https?://|www\.|\b[a-z0-9-]+\.(com|net|org|edu|gov|io|co|me|ly|app|us|uk|ca|info|biz|xyz|link|gg|tv|dev|ai|site|online|shop)\b)`)
-	emailRe  = regexp.MustCompile(`[^\s@]+@[^\s@]+\.[^\s@]+`)
-	digitsRe = regexp.MustCompile(`\d(?:[\s\-.]?\d){4,}`)
-)
-
-// CheckLabeledText enforces the content limits for a labeled reply.
-func CheckLabeledText(text string, maxChars int) error {
-	if strings.TrimSpace(text) == "" {
-		return errors.New("text is empty")
-	}
-	if n := utf8.RuneCountInString(text); n > maxChars {
-		return fmt.Errorf("labeled replies are limited to %d characters (this is %d)", maxChars, n)
-	}
-	for _, r := range text {
-		if (unicode.IsControl(r) && r != '\n') || isBidi(r) {
-			return errors.New("labeled replies can't contain control or hidden characters")
-		}
-	}
-	switch {
-	case linkRe.MatchString(text):
-		return errors.New("labeled replies can't contain links or web addresses")
-	case emailRe.MatchString(text):
-		return errors.New("labeled replies can't contain email addresses")
-	case digitsRe.MatchString(text):
-		return errors.New("labeled replies can't contain long numbers (5 or more digits), such as codes or phone numbers")
-	}
-	return nil
-}
-
-func isBidi(r rune) bool {
-	return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) || r == 0x200E || r == 0x200F || r == 0x061C
-}
-
-// SendLabeledReply sends a short reply labeled with the configured signature,
-// without the confirmation box, if every limit allows it.
-func (w *Writer) SendLabeledReply(ctx context.Context, convID, text string) (SendResult, error) {
-	if w.labeled == nil || w.ledger == nil || strings.TrimSpace(w.labeled.Signature) == "" {
-		return SendResult{}, errors.New("labeled replies are turned off. The user can turn them on with `gm-reader replies on` on their computer and restarting Claude")
-	}
-	w.labeledMu.Lock()
-	defer w.labeledMu.Unlock()
-	cfg := *w.labeled
-	text = strings.TrimSpace(text)
-	if err := CheckLabeledText(text, cfg.MaxChars); err != nil {
-		return SendResult{}, err
-	}
-	conv, m, err := w.sendable(ctx, convID)
+func (w *Writer) sendFile(ctx context.Context, p *Plan) (Result, error) {
+	media, err := w.c.api.UploadMedia(ctx, p.file, filepath.Base(p.Action.Path), p.mime)
 	if err != nil {
-		return SendResult{}, err
+		return Result{}, fmt.Errorf("upload failed, nothing was sent: %w", err)
 	}
-	if err := AutomationAllowed(m, cfg.Groups, cfg.GroupsWithContacts); err != nil {
-		return SendResult{}, err
+	infos := []*gmproto.MessageInfo{{Data: &gmproto.MessageInfo_MediaContent{MediaContent: media}}}
+	if p.Action.Text != "" {
+		infos = append(infos, textInfo(p.Action.Text))
 	}
-	msgs, err := w.c.Messages(ctx, convID, 5, nil)
-	if err != nil {
-		return SendResult{}, fmt.Errorf("could not check the latest message: %w", err)
-	}
-	var latest *model.Message
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if !msgs[i].System {
-			latest = &msgs[i]
-			break
-		}
-	}
-	now := w.now()
-	switch {
-	case latest == nil:
-		return SendResult{}, errors.New("there is no message to reply to in this chat")
-	case latest.FromMe:
-		return SendResult{}, errors.New("the newest message in this chat is already from the user; labeled replies only answer a new message")
-	case now.Sub(latest.Time) > cfg.Window:
-		return SendResult{}, fmt.Errorf("the newest message is older than %d minutes; labeled replies only answer recent messages", int(cfg.Window.Minutes()))
-	}
-	if recent := w.ledger.ChatRepliesSince(convID, now.Add(-time.Hour)); len(recent) >= cfg.PerChatHour {
-		oldest := recent[0]
-		for _, t := range recent {
-			if t.Before(oldest) {
-				oldest = t
-			}
-		}
-		wait := oldest.Add(time.Hour).Sub(now)
-		return SendResult{}, fmt.Errorf("%d labeled replies were already sent in this chat in the last hour; the next one is allowed in %d minutes", len(recent), int(wait.Minutes())+1)
-	}
-	if n := w.ledger.CountSince(now.Add(-24 * time.Hour)); n >= cfg.DailyMax {
-		return SendResult{}, fmt.Errorf("the daily limit of %d labeled replies has been reached", cfg.DailyMax)
-	}
-	body := text + "\n" + strings.TrimSpace(cfg.Signature)
-	res, err := w.send(ctx, conv, []*gmproto.MessageInfo{{
-		Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: body}},
-	}}, "")
-	if err != nil {
-		return res, err
-	}
-	if err := w.ledger.Record(convID, now); err != nil {
-		w.c.log.Warn().Err(err).Msg("Could not record labeled reply for rate limits")
-	}
-	return res, nil
+	return w.send(ctx, p.conv, infos, "")
 }

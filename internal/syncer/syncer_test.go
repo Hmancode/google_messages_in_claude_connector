@@ -10,6 +10,7 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"github.com/Hmancode/google_messages_in_claude_connector/internal/filter"
 	"github.com/Hmancode/google_messages_in_claude_connector/internal/gm"
 	"github.com/Hmancode/google_messages_in_claude_connector/internal/model"
 	"github.com/Hmancode/google_messages_in_claude_connector/internal/session"
@@ -24,6 +25,7 @@ type fakePhone struct {
 	fail      bool
 	msgs      []model.Message
 	calls     int
+	people    []model.Participant
 }
 
 func newPhone() *fakePhone {
@@ -41,11 +43,17 @@ func (p *fakePhone) Status() gm.Status {
 	return gm.Status{Connected: p.connected, PhoneResponding: true}
 }
 func (p *fakePhone) AuthJSON() ([]byte, error) { return []byte(`{}`), nil }
+func (p *fakePhone) Conversation(context.Context, string) (model.Conversation, error) {
+	if p.fail {
+		return model.Conversation{}, errors.New("phone offline")
+	}
+	return model.Conversation{ID: "c1", Name: "Crew", IsGroup: true, Participants: p.people}, nil
+}
 func (p *fakePhone) Conversations(context.Context, int) ([]model.Conversation, error) {
 	if p.fail {
 		return nil, errors.New("phone offline")
 	}
-	return []model.Conversation{{ID: "c1", Name: "Crew", IsGroup: true, LastMessageTime: p.msgs[len(p.msgs)-1].Time}}, nil
+	return []model.Conversation{{ID: "c1", Name: "Crew", IsGroup: true, LastMessageTime: p.msgs[len(p.msgs)-1].Time, Participants: p.people}}, nil
 }
 func (p *fakePhone) Messages(_ context.Context, _ string, limit int, before *model.Cursor) ([]model.Message, error) {
 	p.calls++
@@ -190,5 +198,63 @@ func TestRepairCountdown(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("expected an early expiry warning: %v", r.Warnings)
+	}
+}
+
+func TestServerHidesAndForgets(t *testing.T) {
+	p := newPhone()
+	s := newSyncer(t, p, true)
+	s.opts.Server = true
+	ctx := context.Background()
+	stranger, friend := model.Participant{ID: "x"}, model.Participant{ID: "a", IsContact: true}
+
+	p.people = []model.Participant{stranger}
+	s.Sync(ctx)
+	if c, m, _ := s.db.Totals(); c != 0 || m != 0 {
+		t.Fatalf("a chat without contacts was stored: %d chats, %d messages", c, m)
+	}
+	if _, _, err := s.ReadMessages(ctx, "c1", 10, time.Time{}); !errors.Is(err, ErrHidden) {
+		t.Fatalf("hidden chat could be read: %v", err)
+	}
+
+	p.people = []model.Participant{stranger, friend}
+	p.msgs[299].Text = "Your login code is 123456"
+	s.Sync(ctx)
+	msgs, _, err := s.ReadMessages(ctx, "c1", 5, time.Time{})
+	if err != nil || len(msgs) != 5 || msgs[4].Text != filter.CodeNotice {
+		t.Fatalf("%v %+v", err, msgs)
+	}
+	if hits, _ := s.Search("123456", "", time.Time{}, 5); len(hits) != 0 {
+		t.Fatal("the login code is searchable")
+	}
+
+	p.people = []model.Participant{stranger}
+	if _, _, err := s.ReadMessages(ctx, "c1", 5, time.Time{}); !errors.Is(err, ErrHidden) {
+		t.Fatalf("still readable after the contact was deleted: %v", err)
+	}
+	if c, m, _ := s.db.Totals(); c != 0 || m != 0 {
+		t.Fatal("messages kept after the contact was deleted")
+	}
+	s.Message(model.Message{ID: "late", ConversationID: "c1", Text: "x", Live: true, Time: time.Now()})
+	if _, m, _ := s.db.Totals(); m != 0 {
+		t.Fatal("a new message in a hidden chat was stored")
+	}
+}
+
+func TestReclaimWaitsLongerEachTime(t *testing.T) {
+	s := newSyncer(t, newPhone(), true)
+	now := time.Now()
+	taken := 0
+	for i := 0; i < 24*60; i++ {
+		if s.reclaimDue(true, now) {
+			taken++
+		}
+		now = now.Add(time.Minute)
+	}
+	if taken < 3 || taken > 7 {
+		t.Fatalf("took the session back %d times in a day", taken)
+	}
+	if s.reclaimDue(false, now) {
+		t.Fatal("nothing to take back")
 	}
 }

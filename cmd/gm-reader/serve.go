@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"os"
 	"path/filepath"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -26,7 +27,16 @@ func runServe(ctx context.Context, args []string) error {
 	debug := fs.Bool("debug", false, "write detailed logs (never message text)")
 	chats := fs.Int("chats", 50, "how many recent conversations to keep synced")
 	history := fs.Int("history", 100, "how many messages per conversation to fetch on the first sync")
+	web := fs.Bool("http", false, "run as an always-on server shared by several agents (Linux; see docs/SERVER.md)")
+	so := serverOptions{}
+	fs.StringVar(&so.host, "host", os.Getenv("GM_READER_HOST"), "with --http: the server's name, e.g. server.example.ts.net")
+	fs.StringVar(&so.private, "private-addr", "127.0.0.1:8460", "with --http: address of the private entrance")
+	fs.StringVar(&so.public, "public-addr", os.Getenv("GM_READER_PUBLIC_ADDR"), "with --http: address of the public entrance for Claude's apps (empty: off)")
 	_ = fs.Parse(args)
+	if *web {
+		so.debug, so.chats, so.history = *debug, *chats, *history
+		return runServer(ctx, so)
+	}
 
 	log, libgmLog, closer, err := logx.Open(*debug)
 	if err != nil {
@@ -66,7 +76,11 @@ func runServe(ctx context.Context, args []string) error {
 	defer cancel()
 	go sy.Run(ctx)
 
-	server := mcpserver.New(sy, version)
+	approver, err := mcpserver.NewApprover()
+	if err != nil {
+		return err
+	}
+	server := mcpserver.New(mcpserver.Config{Backend: sy, Version: version, Approver: approver}, mcpserver.Caller{})
 	err = server.Run(ctx, &mcp.StdioTransport{})
 	log.Info().Err(err).Msg("MCP server stopped")
 	if errors.Is(err, context.Canceled) {

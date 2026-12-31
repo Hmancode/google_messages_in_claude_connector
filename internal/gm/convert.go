@@ -41,7 +41,7 @@ func convertConversation(conv *gmproto.Conversation) model.Conversation {
 			Name:      participantName(p),
 			Phone:     phone,
 			IsMe:      p.GetIsMe(),
-			IsContact: p.GetContactID() != "",
+			IsContact: p.GetContactID() != "" && p.GetContactID() != "0",
 		}
 		if mp.IsMe {
 			mp.Name = "Me"

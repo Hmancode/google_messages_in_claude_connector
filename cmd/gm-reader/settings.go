@@ -55,9 +55,9 @@ func printSettings(s session.Settings) {
 	fmt.Printf("  send files (attachments)   %s\n", onOff(s.AllowAttachments))
 	fmt.Printf("  start chats (new-chats)    %s\n", onOff(s.AllowNewChats))
 	if s.Mode() == session.ConfirmDialog {
-		fmt.Println("Confirmation: a Yes/No box on this computer before each message, file and new chat")
+		fmt.Println("Confirmation: a Yes/No box on this computer before every action")
 	} else {
-		fmt.Println("Confirmation: only the Claude app's own approval prompt (no box on this computer)")
+		fmt.Println("Confirmation: a Send / Don't send form in the chat before every action")
 	}
 }
 
@@ -65,7 +65,7 @@ func printSettings(s session.Settings) {
 // setting, so a program cannot quietly turn write actions on.
 func approveChange(ctx context.Context, what string) error {
 	if runtime.GOOS == "windows" {
-		return confirm.New(session.ConfirmDialog).Confirm(ctx, confirm.Request{
+		return confirm.New().Confirm(ctx, confirm.Request{
 			Action:  "change gm-reader settings",
 			Details: what,
 		})
@@ -80,7 +80,7 @@ func runSettings(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("settings", flag.ExitOnError)
 	allow := fs.String("allow", "", "turn actions on: comma-separated from send, react, attachments, new-chats, or all")
 	deny := fs.String("deny", "", "turn actions off: comma-separated from send, react, attachments, new-chats, or all")
-	mode := fs.String("confirm-mode", "", "dialog (Yes/No box on this computer, default) or claude-app (only Claude's approval prompt)")
+	mode := fs.String("confirm-mode", "", "dialog (Yes/No box on this computer, default) or chat (a Send / Don't send form in the chat)")
 	_ = fs.Parse(args)
 
 	st, err := session.Open()
@@ -117,13 +117,13 @@ func runSettings(ctx context.Context, args []string) error {
 	case "":
 	case session.ConfirmDialog:
 		next.ConfirmMode = session.ConfirmDialog
-	case session.ConfirmClaudeApp:
-		next.ConfirmMode = session.ConfirmClaudeApp
-		if f.Settings.Mode() != session.ConfirmClaudeApp {
-			loosened = append(loosened, "stop showing the Yes/No box on this computer (rely on the Claude app's prompt only)")
+	case session.ConfirmChat:
+		next.ConfirmMode = session.ConfirmChat
+		if f.Settings.Mode() != session.ConfirmChat {
+			loosened = append(loosened, "ask with a form in the chat instead of the Yes/No box on this computer")
 		}
 	default:
-		return fmt.Errorf("unknown confirm mode %q (use dialog or claude-app)", *mode)
+		return fmt.Errorf("unknown confirm mode %q (use dialog or chat)", *mode)
 	}
 	if len(loosened) > 0 {
 		fmt.Println("Waiting for you to approve the change on this computer...")
@@ -157,10 +157,10 @@ func runStatus(args []string) error {
 		return nil
 	}
 	fmt.Println("Pairing: saved, paired", f.PairedAt.Local().Format("2006-01-02 15:04"))
-	if secure.Encrypted {
-		fmt.Println("Session file: encrypted with Windows DPAPI (only your Windows user can read it)")
+	if secure.Encrypted() {
+		fmt.Println("Session file: encrypted")
 	} else {
-		fmt.Println("Session file: NOT encrypted on this operating system")
+		fmt.Println("Session file: NOT encrypted")
 	}
 	ref := f.LastContact
 	if ref.IsZero() {
@@ -198,7 +198,8 @@ func runForget(args []string) error {
 		return errors.New("cancelled")
 	}
 	// Only gm-reader's own files are removed, never anything else in the folder.
-	for _, name := range []string{"session.bin", "session.bin.tmp", "cache.db", "cache.db-wal", "cache.db-shm", "gm-reader.log", "gm-reader.log.1"} {
+	for _, name := range []string{"session.bin", "session.bin.tmp", "cache.db", "cache.db-wal", "cache.db-shm", "gm-reader.log", "gm-reader.log.1",
+		"config.db", "config.db-wal", "config.db-shm", "server.lock", "pairing-pending.bin"} {
 		err := os.Remove(filepath.Join(dir, name))
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			fmt.Println("Could not delete", name+":", err, "(quit Claude and try again)")

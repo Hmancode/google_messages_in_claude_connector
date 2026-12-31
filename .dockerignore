@@ -1,0 +1,7 @@
+.git
+dist
+*.exe
+.env
+*.env
+session.bin
+*.db

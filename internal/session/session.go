@@ -25,9 +25,9 @@ const (
 	// ConfirmDialog shows a Windows Yes/No dialog on this computer before each
 	// message send, attachment, or new chat. This is the default.
 	ConfirmDialog = "dialog"
-	// ConfirmClaudeApp relies only on the Claude app's own approval prompt.
-	// Meant for a future headless host where no dialog can be shown.
-	ConfirmClaudeApp = "claude-app"
+	// ConfirmChat shows a Send / Don't send form in the chat. Apps that can't
+	// show the form can't send.
+	ConfirmChat = "chat"
 )
 
 // Settings are the user's choices about what Claude may do.
@@ -41,54 +41,14 @@ type Settings struct {
 }
 
 // Automation holds the optional features for building an assistant on top of
-// gm-reader: labeled replies (short, signed replies sent without the
-// confirmation box, under limits enforced in code) and a hook that pings a URL
-// when new texts arrive. Both are off by default.
+// gm-reader: a hook that pings a URL when new texts arrive. Off by default.
 type Automation struct {
-	// Groups lists group-chat conversation IDs that automation may watch and
-	// reply in. One-on-one chats with saved contacts are always included.
+	// Groups lists group-chat conversation IDs that automation may watch. One-on-one chats with saved contacts are always included.
 	Groups []string `json:"groups,omitempty"`
 	// GroupsWithContacts also includes every group chat that has at least one
 	// person saved in the phone's contacts.
-	GroupsWithContacts bool          `json:"groups_with_contacts,omitempty"`
-	Replies            ReplySettings `json:"replies"`
-	Hook               HookSettings  `json:"hook"`
-}
-
-// ReplySettings configures labeled replies.
-type ReplySettings struct {
-	Enabled bool `json:"enabled"`
-	// Signature is appended by gm-reader to every labeled reply, on its own line.
-	Signature     string `json:"signature"`
-	MaxChars      int    `json:"max_chars,omitempty"`      // per reply, before the signature
-	PerChatHour   int    `json:"per_chat_hour,omitempty"`  // labeled replies per chat in any 60 minutes
-	DailyMax      int    `json:"daily_max,omitempty"`      // labeled replies per 24 hours, all chats
-	WindowMinutes int    `json:"window_minutes,omitempty"` // the newest message must be theirs and this recent
-}
-
-// Defaults for labeled replies.
-const (
-	DefaultReplyMaxChars    = 280
-	DefaultReplyPerChatHour = 3
-	DefaultReplyDailyMax    = 15
-	DefaultReplyWindow      = 120
-)
-
-// Limits returns the settings with defaults filled in.
-func (r ReplySettings) Limits() ReplySettings {
-	if r.MaxChars <= 0 {
-		r.MaxChars = DefaultReplyMaxChars
-	}
-	if r.PerChatHour <= 0 {
-		r.PerChatHour = DefaultReplyPerChatHour
-	}
-	if r.DailyMax <= 0 {
-		r.DailyMax = DefaultReplyDailyMax
-	}
-	if r.WindowMinutes <= 0 {
-		r.WindowMinutes = DefaultReplyWindow
-	}
-	return r
+	GroupsWithContacts bool         `json:"groups_with_contacts,omitempty"`
+	Hook               HookSettings `json:"hook"`
 }
 
 // HookSettings configures the new-text hook.
@@ -123,10 +83,12 @@ func (s Settings) AnyWrite() bool {
 	return s.AllowSend || s.AllowReact || s.AllowAttachments || s.AllowNewChats
 }
 
-// Mode returns the confirmation mode, defaulting to the dialog.
+// Mode returns the confirmation mode, defaulting to the dialog. The old
+// "claude-app" mode, which sent without any check of its own, is gone: files
+// that still say it get the dialog.
 func (s Settings) Mode() string {
-	if s.ConfirmMode == ConfirmClaudeApp {
-		return ConfirmClaudeApp
+	if s.ConfirmMode == ConfirmChat {
+		return ConfirmChat
 	}
 	return ConfirmDialog
 }
@@ -140,9 +102,6 @@ type File struct {
 	// LastContact is the last time data arrived from the phone. Google drops
 	// the pairing after about 14 days without contact.
 	LastContact time.Time `json:"last_contact"`
-	// ReplyLog records when labeled replies were sent, per conversation, for
-	// the rate limits. Entries older than 24 hours are dropped.
-	ReplyLog map[string][]time.Time `json:"reply_log,omitempty"`
 }
 
 // Store reads and writes the session file. Safe for concurrent use.
