@@ -44,7 +44,7 @@ gm-reader copies itself to `%LOCALAPPDATA%\Programs\gm-reader` (a folder in your
    ```
 
    - Type `n` (or just press Enter) for **read-only**. Claude can read and search but never send anything.
-   - Type `y` to allow sending. Every message, new chat and file then pops up a **Yes/No box on this laptop** first, showing who it's going to and what it says. Nothing is sent unless you click **Yes**. (Reactions don't show the box.)
+   - Type `y` to allow sending. Every message, reaction, new chat and file then pops up a **Yes/No box on this laptop** first, showing who it's going to and what it says. Nothing is sent unless you click **Yes**.
 
    You can change this any time (see [below](#changing-what-claude-is-allowed-to-do)).
 
@@ -67,7 +67,7 @@ In a new Claude chat, ask:
 The first time Claude uses a gm-reader tool, Claude asks for permission:
 
 - For read tools (`list_conversations`, `read_messages`, `search_messages`, `search_contacts`, `pairing_status`), "always allow" is fine.
-- For `send_message`, `send_attachment` and `start_chat`, choose **allow once** each time, so you always get a chance to check. The laptop's Yes/No box still appears too.
+- For `send_message`, `send_attachment`, `react_to_message` and `start_chat`, choose **allow once** each time, so you always get a chance to check. The laptop's Yes/No box still appears too.
 
 More things to try:
 
@@ -122,7 +122,7 @@ Turning something **on** pops up a Yes/No box you have to approve, so no other p
 
 ## Optional: automation
 
-gm-reader can also sign and send short replies without the Yes/No box, and ping a URL when new texts arrive, for building an assistant. Both are off by default; the README's [Building an assistant](README.md#building-an-assistant) section explains the limits. To see the commands:
+gm-reader can also ping a URL when new texts arrive, for building an assistant. It's off by default; see [Building an assistant](README.md#building-an-assistant) in the README. To see the commands:
 
 ```powershell
 .\gm-reader.exe automation
