@@ -87,6 +87,7 @@ func runServer(ctx context.Context, o serverOptions) error {
 		return err
 	}
 	defer acc.Close()
+	acc.TextKey = secure.Subkey("action log text ID")
 	dbPath, err := paths.DatabaseFile()
 	if err != nil {
 		return err
@@ -102,7 +103,7 @@ func runServer(ctx context.Context, o serverOptions) error {
 		return err
 	}
 	sy := syncer.New(log, libgmLog, sess, db, syncer.Options{
-		Conversations: o.chats, History: o.history, Server: true,
+		Conversations: o.chats, History: o.history, Server: true, RetryLost: time.Hour,
 		OnMessage: func(conv, id string, at time.Time) {
 			if err := acc.AddEvent(conv, id, at); err != nil {
 				log.Warn().Err(err).Msg("Could not record a new-message event")
@@ -113,6 +114,11 @@ func runServer(ctx context.Context, o serverOptions) error {
 		log.Warn().Msg("Not paired yet")
 	} else if err != nil {
 		log.Error().Err(err).Msg("Could not load session")
+	}
+	if at := sy.PairedAt(); !at.IsZero() {
+		if err := acc.NewPairing(at.UTC().Format(time.RFC3339Nano)); err != nil {
+			return err
+		}
 	}
 	return serveAgents(ctx, o, sy, sy.Run, sy.Problem, acc, from, healthURL, log)
 }

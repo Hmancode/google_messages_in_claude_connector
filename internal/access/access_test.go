@@ -122,6 +122,7 @@ func TestLimits(t *testing.T) {
 func TestLogHasNoText(t *testing.T) {
 	d, path := open(t)
 	text := "CANARY-very-private"
+	d.TextKey = []byte("key")
 	if err := d.Log(Entry{Token: "a", Tool: "send_message", ConversationID: "c1\nforged", Result: "sent", Length: len(text), TextID: d.TextID(text)}); err != nil {
 		t.Fatal(err)
 	}
@@ -205,5 +206,32 @@ func TestSecondProcessRevokes(t *testing.T) {
 	}
 	if _, err := d.Check(context.Background(), secret, false); !errors.Is(err, ErrDenied) {
 		t.Fatal("a revocation from another process must take effect at once")
+	}
+}
+
+func TestRefusalsDontFloodTheLog(t *testing.T) {
+	d, _ := open(t)
+	for range 500 {
+		if err := d.Log(Entry{Token: "a", Tool: "x", Result: "limit"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if es, _ := d.Entries(1000); len(es) != 1 {
+		t.Fatalf("%d lines", len(es))
+	}
+}
+
+func TestNewPairingDropsEvents(t *testing.T) {
+	d, _ := open(t)
+	_ = d.NewPairing("one")
+	_ = d.AddEvent("c1", "m1", time.Now())
+	_ = d.NewPairing("one")
+	if evs, _, _ := d.EventsAfter(0, 10); len(evs) != 1 {
+		t.Fatal("events lost on restart")
+	}
+	_ = d.NewPairing("two")
+	_ = d.AddEvent("c9", "m1", time.Now())
+	if evs, _, _ := d.EventsAfter(1, 10); len(evs) != 1 || evs[0].ConversationID != "c9" {
+		t.Fatalf("a reused message ID was lost: %+v", evs)
 	}
 }

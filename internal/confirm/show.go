@@ -21,6 +21,8 @@ func Lines(fields []Field) string {
 	return b.String()
 }
 
+var flat = strings.NewReplacer("\r\n", " ⏎ ", "\n", " ⏎ ", "\r", " ⏎ ", "\t", " ", "“", "\"", "”", "\"")
+
 // Paragraph lays fields out for a chat form. Claude shows a form's message as
 // one paragraph, so line breaks are made visible. The “ ” marks are
 // ours alone, so text can't pretend to be another field. Nothing is ever cut
@@ -28,8 +30,7 @@ func Lines(fields []Field) string {
 func Paragraph(fields []Field) string {
 	var parts []string
 	for _, f := range fields {
-		v := strings.NewReplacer("\r\n", " ⏎ ", "\n", " ⏎ ", "\r", " ⏎ ", "\t", " ", "“", "\"", "”", "\"").Replace(f.Value)
-		parts = append(parts, Visible(f.Label)+": “"+Visible(v)+"”")
+		parts = append(parts, Visible(flat.Replace(f.Label))+": “"+Visible(flat.Replace(f.Value))+"”")
 	}
 	return strings.Join(parts, " — ")
 }

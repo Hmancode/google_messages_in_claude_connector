@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -44,7 +45,10 @@ type Options struct {
 	// Server is for the always-on shared server: only chats with saved contacts
 	// are visible, login codes are hidden, and lost connections are taken back.
 	Server bool
-	// OnMessage, if set, is told about each new incoming message.
+	// RetryLost is how often to try again after the sign-in or pairing was lost.
+	RetryLost time.Duration
+	// OnMessage, if set, is told about each incoming message since pairing,
+	// however it reached us. It may be told about one more than once.
 	OnMessage func(conversationID, messageID string, at time.Time)
 }
 
@@ -111,6 +115,7 @@ type Syncer struct {
 	// storeMu makes "is this chat visible?" and "store it" one step.
 	storeMu sync.Mutex
 	syncing atomic.Bool
+	again   atomic.Bool
 	kick    chan struct{}
 }
 
@@ -123,12 +128,14 @@ func New(log, libgmLog zerolog.Logger, sess *session.Store, db *store.Store, opt
 
 // Load reads the saved session and prepares the client. No network traffic.
 func (s *Syncer) Load() error {
-	if s.opts.Server {
-		if err := s.db.UseFilter(filter.Version); err != nil {
-			return err
-		}
-	}
 	f, err := s.sess.Load()
+	if err == nil {
+		owner := f.PairedAt.UTC().Format(time.RFC3339Nano)
+		if s.opts.Server {
+			owner += fmt.Sprintf(" filter %d", filter.Version)
+		}
+		err = s.db.UseFor(owner, !s.opts.Server)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
@@ -244,6 +251,8 @@ func (s *Syncer) Run(ctx context.Context) {
 			backoff = time.Hour // retrying won't fix this; the user has to sign in
 		}
 	}
+	s.Ready()
+	lastTry := time.Now()
 	ticker := time.NewTicker(s.opts.RefreshEvery)
 	defer ticker.Stop()
 	for {
@@ -252,14 +261,20 @@ func (s *Syncer) Run(ctx context.Context) {
 			return
 		case <-ticker.C:
 			st := c.Status()
-			if !st.Connected && !st.Unpaired && !st.LoggedOut && strings.HasPrefix(st.LastError, "connection stopped") {
-				s.log.Info().Msg("Reconnecting after the connection stopped")
-				if err := c.Start(ctx); err != nil {
-					s.setSyncErr("reconnect failed: " + err.Error())
-				}
+			lost := st.Unpaired || st.LoggedOut
+			restart := false
+			switch {
+			case lost: // the user has to act, but Google is sometimes wrong
+				restart = s.opts.Server && time.Since(lastTry) >= s.opts.RetryLost
+			case !st.Connected:
+				restart = strings.HasPrefix(st.LastError, "connection stopped")
 			}
-			if s.opts.Server && (st.ActiveElsewhere && st.Idle || s.reclaimDue(st.ActiveElsewhere, time.Now())) {
-				s.log.Info().Bool("idle", st.Idle).Msg("Making this the active session again")
+			if !restart && s.opts.Server && !lost {
+				restart = st.ActiveElsewhere && st.Idle || s.reclaimDue(st.ActiveElsewhere, time.Now())
+			}
+			if restart {
+				lastTry = time.Now()
+				s.log.Info().Bool("idle", st.Idle).Bool("elsewhere", st.ActiveElsewhere).Bool("lost", lost).Msg("Connecting again")
 				c.Close()
 				if err := c.Start(ctx); err != nil {
 					s.setSyncErr("reconnect failed: " + err.Error())
@@ -281,9 +296,19 @@ func (s *Syncer) setSyncErr(msg string) {
 // Sync refreshes the conversation list and fetches new messages.
 func (s *Syncer) Sync(ctx context.Context) {
 	if !s.syncing.CompareAndSwap(false, true) {
+		s.again.Store(true) // sync once more when the running one is done
 		return
 	}
-	defer s.syncing.Store(false)
+	defer func() {
+		s.syncing.Store(false)
+		if s.again.Swap(false) {
+			s.Ready()
+		}
+	}()
+	started := time.Now()
+	s.mu.RLock()
+	previous := s.lastSync
+	s.mu.RUnlock()
 	c := s.getClient()
 	if c == nil {
 		return
@@ -315,7 +340,9 @@ func (s *Syncer) Sync(ctx context.Context) {
 		switch {
 		case count == 0:
 			want = s.opts.History
-		case conv.LastMessageTime.After(latest):
+		case conv.LastMessageTime.After(latest),
+			// A live text can arrive before older ones missed while offline.
+			s.opts.Server && conv.LastMessageTime.After(previous):
 			want = pageSize
 		}
 		if want == 0 {
@@ -330,7 +357,7 @@ func (s *Syncer) Sync(ctx context.Context) {
 	}
 	s.recheckOld(ctx, c, convs)
 	s.mu.Lock()
-	s.lastSync, s.syncErr = time.Now(), ""
+	s.lastSync, s.syncErr = started, ""
 	s.mu.Unlock()
 	s.log.Info().Int("conversations", len(convs)).Int("fetched", fetched).Msg("Sync finished")
 }
@@ -392,9 +419,6 @@ func (s *Syncer) Message(m model.Message) {
 			s.Ready() // a chat we haven't seen yet: sync to find out who it is
 		}
 		return
-	}
-	if s.opts.OnMessage != nil && m.Live && !m.FromMe && !m.System {
-		s.opts.OnMessage(m.ConversationID, m.ID, m.Time)
 	}
 	s.mu.RLock()
 	h := s.hook
@@ -498,6 +522,21 @@ func (s *Syncer) keepMessages(convID string, msgs []model.Message) (bool, error)
 	for _, m := range msgs {
 		if m.ConversationID != convID {
 			return false, errors.New("the phone returned messages from another conversation")
+		}
+	}
+	if s.opts.OnMessage != nil {
+		s.mu.RLock()
+		since := s.pairedAt
+		s.mu.RUnlock()
+		for _, m := range msgs {
+			if m.FromMe || m.System || !m.Time.After(since) {
+				continue
+			}
+			if _, have, err := s.db.Message(convID, m.ID); err != nil {
+				return true, err
+			} else if !have {
+				s.opts.OnMessage(convID, m.ID, m.Time) // before storing, so a crash can't lose it
+			}
 		}
 	}
 	return true, s.db.UpsertMessages(filter.Messages(msgs))
@@ -917,4 +956,11 @@ func (s *Syncer) Problem() string {
 		return "phone-silent"
 	}
 	return ""
+}
+
+// PairedAt says when the current pairing was made, or zero.
+func (s *Syncer) PairedAt() time.Time {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.pairedAt
 }

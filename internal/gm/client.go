@@ -85,7 +85,7 @@ func New(authJSON []byte, libgmLog, log zerolog.Logger, ev Events) (*Client, err
 	if err := json.Unmarshal(authJSON, ad); err != nil {
 		return nil, fmt.Errorf("saved session is unreadable: %w", err)
 	}
-	raw := libgm.NewClient(ad, nil, libgmLog, exhttp.SensibleClientSettings)
+	raw := libgm.NewClient(ad, nil, libgmLog, httpSettings())
 	c := newWithAPI(raw, log, ev)
 	c.raw = raw
 	if !raw.IsLoggedIn() {
@@ -220,6 +220,7 @@ func (c *Client) handle(raw any) {
 		c.setStatus(func(s *Status) { s.LastError = "temporary connection problem: " + evt.Error.Error() })
 	case *events.ListenRecovered:
 		c.setStatus(func(s *Status) { s.LastError = ""; s.Connected = true })
+		go c.ev.Ready() // catch up on what was missed
 	case *events.PhoneNotResponding:
 		c.setStatus(func(s *Status) { s.PhoneResponding = false })
 	case *events.PhoneRespondingAgain:

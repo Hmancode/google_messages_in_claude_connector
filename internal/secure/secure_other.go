@@ -5,7 +5,9 @@ package secure
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -92,4 +94,15 @@ func unprotect(body []byte, mode byte) ([]byte, error) {
 		return plain, nil
 	}
 	return nil, ErrWrongMode
+}
+
+// Subkey derives a separate key for one purpose, or nil without a key.
+func Subkey(purpose string) []byte {
+	k, err := key()
+	if err != nil || k == nil {
+		return nil
+	}
+	m := hmac.New(sha256.New, k)
+	m.Write([]byte(purpose))
+	return m.Sum(nil)
 }

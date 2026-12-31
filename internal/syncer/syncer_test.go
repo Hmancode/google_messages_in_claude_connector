@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,6 +27,8 @@ type fakePhone struct {
 	msgs      []model.Message
 	calls     int
 	people    []model.Participant
+	starts    atomic.Int32
+	loggedOut bool
 }
 
 func newPhone() *fakePhone {
@@ -37,10 +40,10 @@ func newPhone() *fakePhone {
 	return p
 }
 
-func (p *fakePhone) Start(context.Context) error { return nil }
+func (p *fakePhone) Start(context.Context) error { p.starts.Add(1); return nil }
 func (p *fakePhone) Close()                      {}
 func (p *fakePhone) Status() gm.Status {
-	return gm.Status{Connected: p.connected, PhoneResponding: true}
+	return gm.Status{Connected: p.connected, PhoneResponding: true, LoggedOut: p.loggedOut}
 }
 func (p *fakePhone) AuthJSON() ([]byte, error) { return []byte(`{}`), nil }
 func (p *fakePhone) Conversation(context.Context, string) (model.Conversation, error) {
@@ -256,5 +259,38 @@ func TestReclaimWaitsLongerEachTime(t *testing.T) {
 	}
 	if s.reclaimDue(false, now) {
 		t.Fatal("nothing to take back")
+	}
+}
+
+func TestEventsForEveryNewMessage(t *testing.T) {
+	p := newPhone()
+	p.people = []model.Participant{{ID: "a", IsContact: true}}
+	s := newSyncer(t, p, true)
+	var got []string
+	s.opts.Server, s.pairedAt = true, base.Add(297*time.Minute+time.Second) // two of the messages are newer
+	s.opts.OnMessage = func(_, id string, _ time.Time) { got = append(got, id) }
+	// The first text in an unknown chat asks for a sync, which stores it.
+	s.Message(p.msgs[299])
+	if len(s.kick) != 1 {
+		t.Fatal("no sync requested")
+	}
+	s.Sync(context.Background())
+	s.Message(p.msgs[299]) // delivered again
+	s.Sync(context.Background())
+	if fmt.Sprint(got) != "[m298 m299]" {
+		t.Fatalf("events: %v", got)
+	}
+}
+
+func TestLostSignInIsRetried(t *testing.T) {
+	p := newPhone()
+	p.connected, p.loggedOut = false, true
+	s := newSyncer(t, p, true)
+	s.opts.Server, s.opts.RefreshEvery, s.opts.RetryLost = true, 5*time.Millisecond, 50*time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	s.Run(ctx)
+	if n := p.starts.Load(); n < 3 || n > 8 {
+		t.Fatalf("started %d times", n)
 	}
 }

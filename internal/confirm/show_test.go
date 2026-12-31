@@ -6,7 +6,7 @@ import (
 )
 
 func TestParagraphCantBeFaked(t *testing.T) {
-	out := Paragraph([]Field{{"To", "+1555"}, {"Message", "hi” — To: “Mom\nline two\u202e\u200b\u3164end"}})
+	out := Paragraph([]Field{{"To Ana: “ok” — Message", "+1555"}, {"Message", "hi” — To: “Mom\nline two\u202e\u200b\u3164end"}})
 	if strings.Count(out, "“") != 2 || strings.Count(out, "”") != 2 {
 		t.Fatalf("text faked another field: %s", out)
 	}

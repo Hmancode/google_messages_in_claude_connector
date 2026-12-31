@@ -8,7 +8,9 @@ package store
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -125,6 +127,10 @@ func (s *Store) migrate() error {
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("cannot create cache tables: %w", err)
 	}
+	// Deleted words must leave the search index too, not only the messages.
+	if _, err := s.db.Exec("INSERT INTO messages_fts(messages_fts, rank) VALUES ('secure-delete', 1)"); err != nil {
+		return fmt.Errorf("cannot set up the search index: %w", err)
+	}
 	_, err := s.db.Exec(fmt.Sprintf("PRAGMA user_version=%d", schemaVersion))
 	return err
 }
@@ -176,6 +182,7 @@ func (s *Store) UpsertMessages(msgs []model.Message) error {
 			attachments_json, reactions_json, reply_to_id, status, system)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
+			conversation_id=excluded.conversation_id, sender_id=excluded.sender_id,
 			sender_name=excluded.sender_name, from_me=excluded.from_me, ts=excluded.ts,
 			text=excluded.text, attachments_json=excluded.attachments_json,
 			reactions_json=excluded.reactions_json, reply_to_id=excluded.reply_to_id,
@@ -214,22 +221,26 @@ func scanConversation(row interface{ Scan(...any) error }) (model.Conversation, 
 
 const convCols = `id, name, is_group, unread, read_only, last_message_ts, participants_json`
 
-// UseFilter marks the cache as holding only content that passed filter rules
-// of this version. A cache made without them, or with other rules, is emptied.
-func (s *Store) UseFilter(version int) error {
-	id := 0x474D0000 + version
-	var have int
+// UseFor ties the cache to one pairing and set of filter rules. A cache made
+// for another is emptied: a different phone reuses the same IDs for other
+// people. An unmarked cache is kept only if keepUnmarked is set.
+func (s *Store) UseFor(owner string, keepUnmarked bool) error {
+	h := sha256.Sum256([]byte(owner))
+	id := int64(binary.BigEndian.Uint32(h[:4])&0x7fffffff | 1)
+	var have int64
 	if err := s.db.QueryRow("PRAGMA application_id").Scan(&have); err != nil {
 		return err
 	}
 	if have == id {
 		return nil
 	}
-	if _, err := s.db.Exec("DELETE FROM messages; DELETE FROM conversations;"); err != nil {
-		return err
-	}
-	if _, err := s.db.Exec("VACUUM"); err != nil {
-		return err
+	if have != 0 || !keepUnmarked {
+		for _, q := range []string{"DELETE FROM messages", "DELETE FROM conversations",
+			"INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')", "VACUUM"} {
+			if _, err := s.db.Exec(q); err != nil {
+				return err
+			}
+		}
 	}
 	_, err := s.db.Exec(fmt.Sprintf("PRAGMA application_id=%d", id))
 	return err

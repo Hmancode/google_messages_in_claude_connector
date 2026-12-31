@@ -49,3 +49,6 @@ func unprotect(body []byte, mode byte) ([]byte, error) {
 	}
 	return takeBlob(&out), nil
 }
+
+// Subkey is only for the shared server, which doesn't run on Windows.
+func Subkey(string) []byte { return nil }

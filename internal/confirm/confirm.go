@@ -13,10 +13,17 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Timeout is how long the dialog waits before cancelling.
 const Timeout = 2 * time.Minute
+
+// maxShown is the most text the box can show in full.
+const maxShown = 3000
+
+// ErrTooLong means the user couldn't have seen everything they were approving.
+var ErrTooLong = errors.New("the details are too long to show the user in full, so nothing was sent. Use a shorter message or fewer people")
 
 // ErrDeclined is returned when the user said no or did not answer in time.
 var ErrDeclined = errors.New("the user did not approve this action in the confirmation box on their computer (declined or timed out); do not retry unless the user asks")
@@ -44,9 +51,13 @@ func (d *dialog) Confirm(ctx context.Context, r Request) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	details := Visible(r.Details)
+	if utf8.RuneCountInString(details) > maxShown {
+		return ErrTooLong
+	}
 	title := "gm-reader: Claude wants to " + r.Action
 	body := fmt.Sprintf("Claude wants to %s.\n\n%s\n\nClick Yes to allow it, or No to cancel.\nThis box cancels automatically after %d minutes.",
-		strings.ToUpper(r.Action), Sanitize(r.Details, 1500), int(Timeout.Minutes()))
+		strings.ToUpper(r.Action), details, int(Timeout.Minutes()))
 	ok, err := showYesNo(title, body, Timeout)
 	if err != nil {
 		return fmt.Errorf("could not show the confirmation box: %w", err)
@@ -55,14 +66,4 @@ func (d *dialog) Confirm(ctx context.Context, r Request) error {
 		return ErrDeclined
 	}
 	return nil
-}
-
-// Sanitize makes text safe to show in a confirmation box: hidden characters
-// are shown, and long text is shortened with a note saying so.
-func Sanitize(s string, max int) string {
-	r := []rune(Visible(s))
-	if len(r) <= max {
-		return string(r)
-	}
-	return string(r[:max]) + fmt.Sprintf("… (%d more characters not shown)", len(r)-max)
 }

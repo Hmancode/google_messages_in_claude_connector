@@ -419,6 +419,11 @@ func (t *tools) write(ctx context.Context, req *mcp.CallToolRequest, tool string
 
 	default:
 		// Second call: the app returned the user's answer.
+		if t.Access != nil {
+			if err := t.Access.AllowRead(-t.owner()); err != nil { // counted apart from reads
+				return nil, nil, err
+			}
+		}
 		var fp string
 		fp, e.Answer, err = t.Approver.answered(t.owner(), tool, req.Params)
 		if err != nil {

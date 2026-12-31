@@ -11,7 +11,7 @@ There is one live connection to your phone, on the server. Agents connect to the
 These rules run before anything is saved, for every agent:
 
 - Only one-on-one chats with someone in your contacts, and groups with at least one contact, are visible. Everything else, including unknown numbers and most code senders, is hidden and never stored. If gm-reader can't tell, it hides the chat.
-- Texts that look like login codes or sign-in links are replaced with `[login code hidden]`. This is a guess: it misses some and hides some harmless texts.
+- Texts that look like login codes or sign-in links are replaced with `[login code hidden]`. This is a best effort: it misses some codes, and hides some harmless texts, such as any with a six-digit number. Hiding unsaved senders does most of the work.
 - If you delete a contact, that chat disappears and its saved messages are deleted.
 
 ## How sending is approved

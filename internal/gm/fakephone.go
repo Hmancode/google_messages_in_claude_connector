@@ -153,7 +153,7 @@ func (f fakeSide) Connect(context.Context) error {
 	f.mu.Lock()
 	f.up = true
 	f.mu.Unlock()
-	f.handler(&events.ClientReady{})
+	f.handler(&events.ListenRecovered{})
 	return nil
 }
 func (f fakeSide) Disconnect()                       { f.mu.Lock(); f.up = false; f.mu.Unlock() }

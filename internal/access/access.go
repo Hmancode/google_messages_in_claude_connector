@@ -106,11 +106,14 @@ var DefaultLimits = Limits{ReadsPerMinute: 60, SendsPerMinute: 3, SendsHour: 20,
 type DB struct {
 	db     *sql.DB
 	limits Limits
-	key    []byte // for text IDs in the action log
-	now    func() time.Time
+	// TextKey scrambles text IDs in the action log. It must not be stored in
+	// this database, or a backup would let someone test guesses.
+	TextKey []byte
+	now     func() time.Time
 
 	mu    sync.Mutex
 	reads map[int64][]time.Time
+	noted map[string]time.Time // refusals logged in the last minute
 }
 
 // Open opens or creates the database.
@@ -128,23 +131,10 @@ func Open(path string) (*DB, error) {
 		return nil, fmt.Errorf("cannot open the access database: %w", err)
 	}
 	db.SetMaxOpenConns(1)
-	d := &DB{db: db, limits: DefaultLimits, now: time.Now, reads: map[int64][]time.Time{}}
+	d := &DB{db: db, limits: DefaultLimits, now: time.Now, reads: map[int64][]time.Time{}, noted: map[string]time.Time{}}
 	if _, err := db.Exec(schema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("cannot create the access tables: %w", err)
-	}
-	fresh := make([]byte, 32)
-	if _, err := rand.Read(fresh); err != nil {
-		db.Close()
-		return nil, err
-	}
-	if _, err := db.Exec(`INSERT OR IGNORE INTO meta (key, value) VALUES ('text_key', ?)`, fresh); err != nil {
-		db.Close()
-		return nil, err
-	}
-	if err := db.QueryRow(`SELECT value FROM meta WHERE key = 'text_key'`).Scan(&d.key); err != nil {
-		db.Close()
-		return nil, err
 	}
 	return d, nil
 }
@@ -414,10 +404,10 @@ type Entry struct {
 // TextID gives a text a scrambled ID, so two log lines can be matched without
 // storing the text.
 func (d *DB) TextID(text string) string {
-	if text == "" {
+	if text == "" || len(d.TextKey) == 0 {
 		return ""
 	}
-	m := hmac.New(sha256.New, d.key)
+	m := hmac.New(sha256.New, d.TextKey)
 	m.Write([]byte(text))
 	return hex.EncodeToString(m.Sum(nil)[:8])
 }
@@ -436,8 +426,22 @@ func clip(s string, n int) string {
 	return s
 }
 
-// Log records an action.
+// Log records an action. Repeated refusals of the same kind are recorded once a
+// minute, so an agent stuck in a loop can't fill the disk.
 func (d *DB) Log(e Entry) error {
+	if e.Result == "limit" || e.Result == "bad-form" {
+		k := e.Token + "/" + e.Tool + "/" + e.Result
+		now := d.now()
+		d.mu.Lock()
+		recent := now.Sub(d.noted[k]) < time.Minute
+		if !recent {
+			d.noted[k] = now
+		}
+		d.mu.Unlock()
+		if recent {
+			return nil
+		}
+	}
 	_, err := d.db.Exec(`INSERT INTO actions (ts, token, tool, conversation_id, result, answer, length, text_id) VALUES (?,?,?,?,?,?,?,?)`,
 		d.now().UnixMilli(), clip(e.Token, 40), clip(e.Tool, 40), clip(e.ConversationID, 40), clip(e.Result, 40), clip(e.Answer, 40), e.Length, e.TextID)
 	return err
@@ -541,7 +545,23 @@ func (d *DB) Prune() error {
 			return err
 		}
 	}
-	return nil
+	_, err := d.db.Exec(`DELETE FROM actions WHERE id <= (SELECT max(id) FROM actions) - ?`, maxActions)
+	return err
+}
+
+// maxActions caps the action log, whatever its age.
+const maxActions = 1_000_000
+
+// NewPairing drops the events of an earlier pairing: another phone reuses the
+// same IDs. Numbers keep counting up.
+func (d *DB) NewPairing(id string) error {
+	if d.Note("pairing") == id {
+		return nil
+	}
+	if _, err := d.db.Exec(`DELETE FROM events`); err != nil {
+		return err
+	}
+	return d.SetNote("pairing", id)
 }
 
 // --- backup ------------------------------------------------------------------

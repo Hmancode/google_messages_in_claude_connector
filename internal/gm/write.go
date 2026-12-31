@@ -548,7 +548,7 @@ func (w *Writer) send(ctx context.Context, conv *gmproto.Conversation, infos []*
 	if replyTo != "" {
 		req.Reply = &gmproto.ReplyPayload{MessageID: replyTo}
 	}
-	resp, err := w.c.api.SendMessage(ctx, req)
+	resp, err := w.c.api.SendMessage(once(ctx), req)
 	if err != nil {
 		return Result{}, fmt.Errorf("%w (%v)", ErrUnknown, err)
 	}
@@ -563,7 +563,7 @@ func (w *Writer) react(ctx context.Context, p *Plan) (Result, error) {
 	if p.Action.Remove {
 		action, status = gmproto.SendReactionRequest_REMOVE, "reaction removed"
 	}
-	resp, err := w.c.api.SendReaction(ctx, &gmproto.SendReactionRequest{
+	resp, err := w.c.api.SendReaction(once(ctx), &gmproto.SendReactionRequest{
 		MessageID:    p.Action.MessageID,
 		ReactionData: gmproto.MakeReactionData(p.Action.Emoji),
 		Action:       action,
@@ -586,7 +586,7 @@ func (w *Writer) startChat(ctx context.Context, p *Plan) (Result, error) {
 	if p.Action.GroupName != "" {
 		req.RCSGroupName = &p.Action.GroupName
 	}
-	resp, err := w.c.api.GetOrCreateConversation(ctx, req)
+	resp, err := w.c.api.GetOrCreateConversation(once(ctx), req)
 	if err != nil {
 		return Result{}, fmt.Errorf("%w (%v)", ErrUnknown, err)
 	}
