@@ -9,8 +9,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Encrypted is true when the session file is protected by the operating system.
-const Encrypted = true
+// Encrypted reports that the session file is protected by the operating system.
+func Encrypted() bool { return true }
 
 // Extra entropy so a different program calling DPAPI with the same user
 // cannot decrypt the blob without also knowing this value.
@@ -49,3 +49,6 @@ func unprotect(body []byte, mode byte) ([]byte, error) {
 	}
 	return takeBlob(&out), nil
 }
+
+// Subkey is only for the shared server, which doesn't run on Windows.
+func Subkey(string) []byte { return nil }

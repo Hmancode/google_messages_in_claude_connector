@@ -13,7 +13,7 @@ func TestRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	if runtime.GOOS == "windows" {
-		if !Encrypted {
+		if !Encrypted() {
 			t.Fatal("Windows build must use DPAPI")
 		}
 		if bytes.Contains(sealed, []byte("canary-secret-value")) {

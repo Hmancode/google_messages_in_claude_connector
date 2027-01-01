@@ -28,6 +28,9 @@ type Status struct {
 	// example a messages.google.com tab) has taken over. gm-reader does not
 	// grab the session back on its own.
 	ActiveElsewhere bool
+	// Idle is true with ActiveElsewhere when Google dropped the session only
+	// for being quiet, not because another browser took over.
+	Idle bool
 	// Unpaired is true when Google or the phone revoked this pairing.
 	Unpaired  bool
 	LoggedOut bool // cookies expired or were signed out; refresh them
@@ -68,13 +71,21 @@ func LibgmLogger(w io.Writer, debug bool) zerolog.Logger {
 	return zerolog.New(redactingWriter{w}).Level(level).With().Timestamp().Str("component", "libgm").Logger()
 }
 
+// fakePhone is only set in test builds (see fakephone.go).
+var fakePhone func() api
+
 // New creates a client from a saved session. It does not connect.
 func New(authJSON []byte, libgmLog, log zerolog.Logger, ev Events) (*Client, error) {
+	if fakePhone != nil {
+		c := newWithAPI(fakePhone(), log, ev)
+		c.raw = libgm.NewClient(libgm.NewAuthData(), nil, zerolog.Nop(), exhttp.SensibleClientSettings)
+		return c, nil
+	}
 	ad := libgm.NewAuthData()
 	if err := json.Unmarshal(authJSON, ad); err != nil {
 		return nil, fmt.Errorf("saved session is unreadable: %w", err)
 	}
-	raw := libgm.NewClient(ad, nil, libgmLog, exhttp.SensibleClientSettings)
+	raw := libgm.NewClient(ad, nil, libgmLog, httpSettings())
 	c := newWithAPI(raw, log, ev)
 	c.raw = raw
 	if !raw.IsLoggedIn() {
@@ -106,7 +117,18 @@ func (c *Client) AuthJSON() ([]byte, error) {
 
 // Start connects to Google's relay and begins receiving updates.
 func (c *Client) Start(ctx context.Context) error {
-	return c.api.Connect(ctx)
+	err := c.api.Connect(ctx)
+	if err != nil {
+		p := credentialProblem(err)
+		c.setStatus(func(s *Status) {
+			s.Connected = false
+			s.Unpaired, s.LoggedOut = p == problemUnpaired, p == problemLoggedOut
+		})
+		return err
+	}
+	// Connecting makes this the active session again; Google says so if not.
+	c.setStatus(func(s *Status) { s.Unpaired, s.LoggedOut, s.ActiveElsewhere, s.Idle = false, false, false, false })
+	return nil
 }
 
 // Close disconnects.
@@ -173,12 +195,13 @@ func (c *Client) handle(raw any) {
 	case *gmproto.UserAlertEvent:
 		switch evt.GetAlertType() {
 		case gmproto.AlertType_BROWSER_ACTIVE:
-			c.setStatus(func(s *Status) { s.ActiveElsewhere = false; s.Connected = true })
+			c.setStatus(func(s *Status) { s.ActiveElsewhere, s.Idle, s.Connected = false, false, true })
 		case gmproto.AlertType_BROWSER_INACTIVE,
 			gmproto.AlertType_BROWSER_INACTIVE_FROM_TIMEOUT,
 			gmproto.AlertType_BROWSER_INACTIVE_FROM_INACTIVITY:
 			// Deliberately not calling SetActiveSession to take it back.
-			c.setStatus(func(s *Status) { s.ActiveElsewhere = true })
+			idle := evt.GetAlertType() != gmproto.AlertType_BROWSER_INACTIVE
+			c.setStatus(func(s *Status) { s.ActiveElsewhere, s.Idle = true, idle })
 		}
 	case *events.AuthTokenRefreshed:
 		go c.ev.SessionChanged()
@@ -197,6 +220,7 @@ func (c *Client) handle(raw any) {
 		c.setStatus(func(s *Status) { s.LastError = "temporary connection problem: " + evt.Error.Error() })
 	case *events.ListenRecovered:
 		c.setStatus(func(s *Status) { s.LastError = ""; s.Connected = true })
+		go c.ev.Ready() // catch up on what was missed
 	case *events.PhoneNotResponding:
 		c.setStatus(func(s *Status) { s.PhoneResponding = false })
 	case *events.PhoneRespondingAgain:
@@ -231,7 +255,7 @@ func credentialProblem(err error) problem {
 		return problemUnpaired
 	case errors.Is(err, events.ErrInvalidCredentials):
 		return problemLoggedOut
-	case errors.As(err, &httpErr) && httpErr.Action == "polling" && httpErr.Resp != nil && httpErr.Resp.StatusCode == http.StatusUnauthorized:
+	case errors.As(err, &httpErr) && httpErr.Resp != nil && httpErr.Resp.StatusCode == http.StatusUnauthorized:
 		return problemLoggedOut
 	}
 	return problemNone
@@ -282,6 +306,9 @@ func (c *Client) Conversations(ctx context.Context, limit int) ([]model.Conversa
 	return out, nil
 }
 
+// ErrNoConversation means the phone has no such conversation.
+var ErrNoConversation = errors.New("that conversation does not exist")
+
 // Conversation fetches one conversation.
 func (c *Client) Conversation(ctx context.Context, id string) (model.Conversation, error) {
 	conv, err := c.api.GetConversation(ctx, id)
@@ -290,7 +317,7 @@ func (c *Client) Conversation(ctx context.Context, id string) (model.Conversatio
 	}
 	c.touch()
 	if conv.GetConversationID() == "" {
-		return model.Conversation{}, fmt.Errorf("conversation %q not found", id)
+		return model.Conversation{}, ErrNoConversation
 	}
 	return c.noteConversation(conv), nil
 }
@@ -326,20 +353,31 @@ func (c *Client) Messages(ctx context.Context, convID string, limit int, before 
 	return out, nil
 }
 
-// Contacts returns the phone's contacts.
+// maxContactPages stops a misbehaving phone from paging forever.
+const maxContactPages = 100
+
+// Contacts returns the phone's saved contacts.
 func (c *Client) Contacts(ctx context.Context) ([]model.Contact, error) {
-	resp, err := c.api.ListContacts(ctx)
-	if err != nil {
-		return nil, err
-	}
-	c.touch()
-	out := make([]model.Contact, 0, len(resp.GetContacts()))
-	for _, ct := range resp.GetContacts() {
-		phone := ct.GetNumber().GetFormattedNumber()
-		if phone == "" {
-			phone = ct.GetNumber().GetNumber()
+	out := []model.Contact{}
+	token := ""
+	for range maxContactPages {
+		resp, err := c.api.ListContacts(ctx, token)
+		if err != nil {
+			return nil, err
 		}
-		out = append(out, model.Contact{Name: ct.GetName(), Phone: phone})
+		c.touch()
+		for _, ct := range resp.GetContacts() {
+			phone := ct.GetNumber().GetFormattedNumber()
+			if phone == "" {
+				phone = ct.GetNumber().GetNumber()
+			}
+			out = append(out, model.Contact{Name: ct.GetName(), Phone: phone, Number: ct.GetNumber().GetNumber()})
+		}
+		next := resp.GetNextPageToken()
+		if next == "" || next == token {
+			break
+		}
+		token = next
 	}
 	return out, nil
 }

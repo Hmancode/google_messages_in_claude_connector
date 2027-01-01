@@ -41,13 +41,15 @@ var writeAllowed = set("SendMessage", "SendReaction", "GetOrCreateConversation",
 
 // bannedStateChanging would change messages, chats, settings or the pairing.
 var bannedStateChanging = set(
-	"MarkRead",                            // marks chats read on the phone
-	"DeleteMessage",                       // deletes messages
-	"DeleteConversation",                  // deletes chats
-	"UpdateConversation",                  // archive, mute, rename, delete
-	"SetTyping",                           // sends typing indicators
-	"UpdateSettings",                      // changes Messages settings
-	"RegisterPush",                        // registers push and changes settings
+	"MarkRead",                                                                   // marks chats read on the phone
+	"DeleteMessage",                                                              // deletes messages
+	"DeleteConversation",                                                         // deletes chats
+	"UpdateConversation",                                                         // archive, mute, rename, delete
+	"SetTyping",                                                                  // sends typing indicators
+	"UpdateSettings",                                                             // changes Messages settings
+	"RegisterPush",                                                               // registers push and changes settings
+	"AddParticipantToRCSGroup", "RemoveParticipantFromRCSGroup", "LeaveRCSGroup", // change who is in a group
+	"CancelGaiaPairing",                   // only libgm itself cancels a pairing
 	"SetActiveSession",                    // takes over from other web sessions
 	"Unpair", "UnpairBugle", "UnpairGaia", // revoke pairing; done on the phone instead
 	"StartUploadMedia", "FinalizeUploadMedia", // only via UploadMedia in write.go
@@ -56,11 +58,12 @@ var bannedStateChanging = set(
 // bannedUnneeded are reads or plumbing gm-reader has no use for. Keeping them
 // off keeps the surface small (and media is never downloaded).
 var bannedUnneeded = set(
-	"DoGaiaPairing", "StartLogin", "GenerateQRCodeData", "RegisterPhoneRelay", "RefreshPhoneRelay",
+	"StartLogin", "GenerateQRCodeData", "RegisterPhoneRelay", "RefreshPhoneRelay",
 	"GetWebEncryptionKey", "Reconnect", "ConnectBackground", "HandleRPCMsg",
 	"SetPingInterval", "SetAlertTimeoutCount", "SetDataReceiveCheckInterval",
 	"DownloadMedia", "DownloadAvatar", "GetFullSizeImage", "GetParticipantThumbnail", "GetContactThumbnail",
-	"ListTopContacts", "GetConversationType", "IsBugleDefault", "HasOtherGaiaPhone",
+	"ListTopContacts", "GetConversationType", "IsBugleDefault", "HasOtherGaiaPhone", "PairedPhoneRegistered",
+	"ListStickerPacks", "DownloadSticker",
 )
 
 // unsafeAllowed lists the only files that may import "unsafe" (Windows API calls).

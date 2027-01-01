@@ -14,7 +14,6 @@ import (
 
 	"github.com/Hmancode/google_messages_in_claude_connector/internal/hook"
 	"github.com/Hmancode/google_messages_in_claude_connector/internal/model"
-	"github.com/Hmancode/google_messages_in_claude_connector/internal/session"
 )
 
 func TestHookOnlyForNewTextsFromAllowedSenders(t *testing.T) {
@@ -53,7 +52,7 @@ func TestHookOnlyForNewTextsFromAllowedSenders(t *testing.T) {
 	s.Message(msg("3", "g1", true, false, now))                      // allowed group: yes
 	s.Message(msg("4", "g2", true, false, now))                      // other group: no
 	s.Message(msg("5", "d1", false, false, now))                     // replayed history: no
-	s.Message(msg("6", "d1", true, true, now))                       // sent by the user (or a labeled reply): no
+	s.Message(msg("6", "d1", true, true, now))                       // sent by the user: no
 	s.Message(msg("7", "d1", true, false, now.Add(-30*time.Minute))) // stale: no
 	time.Sleep(300 * time.Millisecond)
 
@@ -86,33 +85,5 @@ func TestHookOnlyForNewTextsFromAllowedSenders(t *testing.T) {
 	}
 	if strings.Contains(texts[0], "secret") || strings.Contains(texts[0], "Saved Friend") {
 		t.Fatal("hook must not carry message text or names")
-	}
-}
-
-func TestReplyLedgerPersistsAndTrims(t *testing.T) {
-	s := newSyncer(t, newPhone(), true)
-	if err := s.sess.Save(&session.File{Auth: []byte(`{}`)}); err != nil {
-		t.Fatal(err)
-	}
-	s.replyLog = map[string][]time.Time{}
-	now := time.Now()
-	if err := s.Record("d1", now.Add(-25*time.Hour)); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Record("d1", now); err != nil {
-		t.Fatal(err)
-	}
-	if got := s.CountSince(now.Add(-24 * time.Hour)); got != 1 {
-		t.Fatalf("expected 1 reply in the last day, got %d", got)
-	}
-	f, err := s.sess.Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(f.ReplyLog["d1"]) != 1 || !f.ReplyLog["d1"][0].Equal(now) {
-		t.Fatalf("log not persisted or not trimmed: %v", f.ReplyLog)
-	}
-	if got := s.ChatRepliesSince("d1", now.Add(-time.Hour)); len(got) != 1 || !got[0].Equal(now) {
-		t.Fatalf("ChatRepliesSince wrong: %v", got)
 	}
 }

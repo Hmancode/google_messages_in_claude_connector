@@ -41,7 +41,11 @@ func (f fakeBackend) Writer() *gm.Writer         { return f.writer }
 func connect(t *testing.T, b Backend) *mcp.ClientSession {
 	t.Helper()
 	ctx := context.Background()
-	srv := New(b, "test")
+	ap, err := NewApprover()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := New(Config{Backend: b, Version: "test", Approver: ap}, Caller{})
 	st, ct := mcp.NewInMemoryTransports()
 	if _, err := srv.Connect(ctx, st, nil); err != nil {
 		t.Fatal(err)
@@ -102,7 +106,7 @@ func TestWriteToolsOnlyWhenEnabled(t *testing.T) {
 	if send.ReadOnlyHint || send.DestructiveHint == nil || !*send.DestructiveHint {
 		t.Fatal("send_message must be non-read-only and destructive so the Claude app asks before each use")
 	}
-	if !strings.Contains(tools["send_message"].Description, "explicit OK") {
+	if !strings.Contains(tools["send_message"].Description, "Yes/No box") {
 		t.Fatal("send_message must tell Claude to get the user's OK first")
 	}
 }
@@ -137,26 +141,5 @@ func TestBadInputIsToolError(t *testing.T) {
 	}
 	if !res.IsError {
 		t.Fatal("an unreadable time should be reported as a tool error")
-	}
-}
-
-func TestLabeledReplyToolOnlyWhenEnabled(t *testing.T) {
-	w := &gm.Writer{}
-	cs := connect(t, fakeBackend{writer: w})
-	names, _ := toolNames(t, cs)
-	for _, n := range names {
-		if n == "send_labeled_reply" {
-			t.Fatal("labeled replies must not be offered unless enabled")
-		}
-	}
-	w.EnableLabeledReplies(gm.LabeledConfig{Signature: "— Sam's assistant", MaxChars: 280, PerChatHour: 5, DailyMax: 15, Window: 2 * time.Hour}, nil)
-	cs = connect(t, fakeBackend{writer: w})
-	_, tools := toolNames(t, cs)
-	tl, ok := tools["send_labeled_reply"]
-	if !ok {
-		t.Fatal("send_labeled_reply missing when enabled")
-	}
-	if !strings.Contains(tl.Description, "Sam's assistant") || !strings.Contains(tl.Description, "280 characters") || !strings.Contains(tl.Description, "at most 5 labeled replies per chat") {
-		t.Fatalf("description must state the signature and limits: %s", tl.Description)
 	}
 }

@@ -6,11 +6,17 @@ import (
 	"io"
 )
 
-// redactedKeys are log fields libgm may fill with raw protocol data or
-// response bodies. They are removed before anything reaches the log file.
-var redactedKeys = []string{"data", "resp_body", "body", "devices", "content", "text", "message_data", "cookies", "token"}
+// safeKeys are the libgm log fields that may be written. libgm also logs raw
+// phone data under various names, so anything not listed here is dropped.
+var safeKeys = map[string]bool{
+	"level": true, "time": true, "component": true, "message": true,
+	"action": true, "message_action": true, "event_type": true, "type": true,
+	"status_code": true, "statusCode": true, "attempt": true, "retry_in": true,
+	"sleep_seconds": true, "disconnected_at": true, "listen_id": true, "error_count": true,
+	"duration": true, "count": true,
+}
 
-// redactingWriter strips risky fields from libgm's JSON log lines.
+// redactingWriter keeps only safe fields of libgm's JSON log lines.
 type redactingWriter struct{ w io.Writer }
 
 func (r redactingWriter) Write(p []byte) (int, error) {
@@ -19,16 +25,11 @@ func (r redactingWriter) Write(p []byte) (int, error) {
 		// Not a JSON object: drop it rather than risk writing payload data.
 		return len(p), nil
 	}
-	changed := false
-	for _, k := range redactedKeys {
-		if _, ok := obj[k]; ok {
+	for k, v := range obj {
+		// Objects and arrays could hold anything, whatever they're called.
+		if !safeKeys[k] || bytes.HasPrefix(v, []byte("{")) || bytes.HasPrefix(v, []byte("[")) {
 			obj[k] = json.RawMessage(`"[redacted]"`)
-			changed = true
 		}
-	}
-	if !changed {
-		_, err := r.w.Write(p)
-		return len(p), err
 	}
 	out, err := json.Marshal(obj)
 	if err != nil {

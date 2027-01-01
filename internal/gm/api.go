@@ -28,18 +28,17 @@ type api interface {
 	IsConnected() bool
 	IsLoggedIn() bool
 	FetchConfig(ctx context.Context) error
-	StartGaiaPairing(ctx, bgCtx context.Context) (string, *libgm.PairingSession, error)
+	StartGaiaPairing(ctx, bgCtx context.Context, token *libgm.BotGuardToken) (string, *libgm.PairingSession, error)
 	FinishGaiaPairing(ctx context.Context, ps *libgm.PairingSession) (string, error)
 
 	// Reading.
 	ListConversations(ctx context.Context, req *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error)
 	GetConversation(ctx context.Context, conversationID string) (*gmproto.Conversation, error)
 	FetchMessages(ctx context.Context, conversationID string, count int64, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error)
-	ListContacts(ctx context.Context) (*gmproto.ListContactsResponse, error)
+	ListContacts(ctx context.Context, pageToken string) (*gmproto.ListContactsResponse, error)
 
 	// Writing. Only internal/gm/write.go may call these, and only after the
-	// user's settings allow it and (for sends, attachments and new chats) the
-	// user has confirmed in the dialog.
+	// user's settings allow it and the user has approved that exact action.
 	SendMessage(ctx context.Context, req *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error)
 	SendReaction(ctx context.Context, req *gmproto.SendReactionRequest) (*gmproto.SendReactionResponse, error)
 	GetOrCreateConversation(ctx context.Context, req *gmproto.GetOrCreateConversationRequest) (*gmproto.GetOrCreateConversationResponse, error)

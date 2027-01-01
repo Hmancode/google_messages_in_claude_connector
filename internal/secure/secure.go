@@ -1,9 +1,10 @@
 // Package secure encrypts the pairing session at rest.
 //
 // On Windows it uses DPAPI with user scope: only the same Windows user on the
-// same computer can decrypt the file. On other systems (used only for
-// development and tests today) the data is stored as-is with owner-only file
-// permissions, and Encrypted reports false so pairing_status can warn.
+// same computer can decrypt the file. On other systems it uses AES-256-GCM
+// with the key in GM_READER_KEY. Without a key the data is stored as-is with
+// owner-only file permissions, and Encrypted reports false; server mode refuses
+// to run that way.
 package secure
 
 import (
@@ -16,6 +17,7 @@ var magic = []byte("GMR1")
 const (
 	modePlain byte = 0
 	modeDPAPI byte = 1
+	modeKey   byte = 2
 )
 
 // ErrWrongMode is returned when a file was written in a mode this build cannot read.

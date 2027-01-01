@@ -61,3 +61,13 @@ func DatabaseFile() (string, error) { return file("cache.db") }
 
 // LogFile is the log file. Message bodies are never written to it.
 func LogFile() (string, error) { return file("gm-reader.log") }
+
+// AccessFile holds the shared server's tokens (hashed), limits and action log.
+func AccessFile() (string, error) { return file("config.db") }
+
+// LockFile stops two shared servers using one data folder.
+func LockFile() (string, error) { return file("server.lock") }
+
+// PendingFile holds an unfinished, encrypted sign-in while Google's browser
+// check is done.
+func PendingFile() (string, error) { return file("pairing-pending.bin") }

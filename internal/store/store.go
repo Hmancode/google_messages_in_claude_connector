@@ -8,7 +8,9 @@ package store
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -90,7 +92,7 @@ func Open(path string) (*Store, error) {
 		if err := fts5.Register(c); err != nil {
 			return err
 		}
-		pragmas := "PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;"
+		pragmas := "PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;"
 		if !inMemory {
 			pragmas += " PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
 		}
@@ -124,6 +126,10 @@ func (s *Store) migrate() error {
 	}
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("cannot create cache tables: %w", err)
+	}
+	// Deleted words must leave the search index too, not only the messages.
+	if _, err := s.db.Exec("INSERT INTO messages_fts(messages_fts, rank) VALUES ('secure-delete', 1)"); err != nil {
+		return fmt.Errorf("cannot set up the search index: %w", err)
 	}
 	_, err := s.db.Exec(fmt.Sprintf("PRAGMA user_version=%d", schemaVersion))
 	return err
@@ -176,6 +182,7 @@ func (s *Store) UpsertMessages(msgs []model.Message) error {
 			attachments_json, reactions_json, reply_to_id, status, system)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
+			conversation_id=excluded.conversation_id, sender_id=excluded.sender_id,
 			sender_name=excluded.sender_name, from_me=excluded.from_me, ts=excluded.ts,
 			text=excluded.text, attachments_json=excluded.attachments_json,
 			reactions_json=excluded.reactions_json, reply_to_id=excluded.reply_to_id,
@@ -213,6 +220,74 @@ func scanConversation(row interface{ Scan(...any) error }) (model.Conversation, 
 }
 
 const convCols = `id, name, is_group, unread, read_only, last_message_ts, participants_json`
+
+// UseFor ties the cache to one pairing and set of filter rules. A cache made
+// for another is emptied: a different phone reuses the same IDs for other
+// people. An unmarked cache is kept only if keepUnmarked is set.
+func (s *Store) UseFor(owner string, keepUnmarked bool) error {
+	h := sha256.Sum256([]byte(owner))
+	id := int64(binary.BigEndian.Uint32(h[:4])&0x7fffffff | 1)
+	var have int64
+	if err := s.db.QueryRow("PRAGMA application_id").Scan(&have); err != nil {
+		return err
+	}
+	if have == id {
+		return nil
+	}
+	if have != 0 || !keepUnmarked {
+		for _, q := range []string{"DELETE FROM messages", "DELETE FROM conversations",
+			"INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')", "VACUUM"} {
+			if _, err := s.db.Exec(q); err != nil {
+				return err
+			}
+		}
+	}
+	_, err := s.db.Exec(fmt.Sprintf("PRAGMA application_id=%d", id))
+	return err
+}
+
+// ForgetChat removes a conversation and its messages from the cache.
+// It never touches the phone.
+func (s *Store) ForgetChat(id string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, q := range []string{`DELETE FROM messages WHERE conversation_id = ?`, `DELETE FROM conversations WHERE id = ?`} {
+		if _, err := tx.Exec(q, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ConversationIDs lists every cached conversation.
+func (s *Store) ConversationIDs() ([]string, error) {
+	rows, err := s.db.Query(`SELECT id FROM conversations ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// Message returns one cached message.
+func (s *Store) Message(convID, id string) (model.Message, bool, error) {
+	m, err := scanMessage(s.db.QueryRow(`SELECT `+msgCols+` FROM messages WHERE conversation_id = ? AND id = ?`, convID, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return m, false, nil
+	}
+	return m, err == nil, err
+}
 
 // Conversations lists cached conversations, most recent first.
 func (s *Store) Conversations(limit int, onlyGroups bool) ([]model.Conversation, error) {

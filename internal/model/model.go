@@ -63,6 +63,8 @@ type Message struct {
 type Contact struct {
 	Name  string `json:"name"`
 	Phone string `json:"phone"`
+	// Number is the unformatted number, used to start chats.
+	Number string `json:"-"`
 }
 
 // Cursor marks a position in a conversation's history for paging backwards.

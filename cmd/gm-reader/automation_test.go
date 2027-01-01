@@ -32,44 +32,6 @@ func seedSession(t *testing.T) *session.Store {
 
 func answer(s string) { stdin = bufio.NewReader(strings.NewReader(s)) }
 
-func TestAutomationRepliesApproveAndDecline(t *testing.T) {
-	st := seedSession(t)
-	ctx := context.Background()
-
-	answer("no\n")
-	if err := runAutomation(ctx, []string{"replies", "on", "--signature", "- Sam's assistant"}); err == nil {
-		t.Fatal("declining must not change anything")
-	}
-	f, _ := st.Load()
-	if f.Settings.Automation.Replies.Enabled {
-		t.Fatal("replies turned on despite declining")
-	}
-
-	if err := runAutomation(ctx, []string{"replies", "on"}); err == nil {
-		t.Fatal("a signature must be required")
-	}
-
-	answer("yes\n")
-	if err := runAutomation(ctx, []string{"replies", "on", "--signature", "- Sam's assistant", "--daily", "5"}); err != nil {
-		t.Fatal(err)
-	}
-	f, _ = st.Load()
-	r := f.Settings.Automation.Replies
-	if !r.Enabled || r.Signature != "- Sam's assistant" || r.DailyMax != 5 || r.MaxChars != 280 {
-		t.Fatalf("unexpected settings: %+v", r)
-	}
-
-	// Turning off needs no approval.
-	answer("")
-	if err := runAutomation(ctx, []string{"replies", "off"}); err != nil {
-		t.Fatal(err)
-	}
-	f, _ = st.Load()
-	if f.Settings.Automation.Replies.Enabled {
-		t.Fatal("replies still on")
-	}
-}
-
 func TestAutomationGroupsAndHook(t *testing.T) {
 	st := seedSession(t)
 	ctx := context.Background()

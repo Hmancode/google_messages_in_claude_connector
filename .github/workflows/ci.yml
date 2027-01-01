@@ -45,9 +45,13 @@ jobs:
         run: |
           go vet ./...
           GOOS=windows go vet ./...
+          go vet -tags fakephone ./...
 
       - name: Test (includes the read-only guard)
         run: go test ./...
+
+      - name: End-to-end test of the shared server (pretend phone)
+        run: go test -tags fakephone ./cmd/gm-reader
 
       - name: Banned-call grep
         run: ./scripts/check-banned.sh
@@ -61,6 +65,12 @@ jobs:
         run: |
           python3 scripts/smoke_test.py dist/gm-reader
           python3 scripts/smoke_test.py dist/gm-reader --no-cache
+
+      - name: Released builds must not contain the pretend phone
+        run: "! grep -q 'PRETEND PHONE' dist/gm-reader dist/gm-reader.exe"
+
+      - name: Docker image builds
+        run: docker build --build-arg VERSION=ci -t gm-reader:ci .
 
   windows:
     runs-on: windows-latest

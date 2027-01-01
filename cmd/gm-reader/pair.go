@@ -207,9 +207,49 @@ func pairPhone(ctx context.Context, st *session.Store, existing *session.File, c
 	sctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	p, emoji, err := gm.StartPairing(sctx, cookies, libgmLog)
+	var check *gm.NeedsBrowserCheck
+	if errors.As(err, &check) {
+		out, cerr := askBrowserCheck()
+		if cerr != nil {
+			return cerr
+		}
+		rctx, rcancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer rcancel()
+		p, emoji, err = gm.ResumePairing(rctx, check.Auth, out, libgmLog)
+	}
 	if err != nil {
 		return err
 	}
+	auth, err := waitForTap(ctx, p, emoji)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	f := &session.File{Auth: auth, PairedAt: now, LastContact: now}
+	if existing != nil {
+		f.Settings = existing.Settings
+		fmt.Println("  Kept your current settings (see them with: gm-reader settings).")
+	} else {
+		fmt.Println()
+		fmt.Println("  Claude can always read and search your messages. It can also send")
+		fmt.Println("  messages, react, start new chats and send files, but only if you allow it.")
+		fmt.Println("  If you allow it, every one of them pops up a Yes/No box on this computer")
+		fmt.Println("  first, and nothing is sent unless you click Yes.")
+		fmt.Println("  (You can change this later with `gm-reader settings`.)")
+		allow := yes("\n  Let Claude send messages, react, start chats and send files?")
+		f.Settings = session.Settings{
+			AllowSend: allow, AllowReact: allow, AllowAttachments: allow, AllowNewChats: allow,
+			ConfirmMode: session.ConfirmDialog,
+		}
+	}
+	if err := st.Save(f); err != nil {
+		return fmt.Errorf("linked, but could not save the pairing: %w", err)
+	}
+	return nil
+}
+
+// waitForTap shows the emoji and waits for the user to tap it on the phone.
+func waitForTap(ctx context.Context, p *gm.Pairing, emoji string) ([]byte, error) {
 	fmt.Println()
 	fmt.Println("  On your phone, Google Messages should now show a pairing request.")
 	fmt.Println("  Tap this emoji there:")
@@ -222,32 +262,31 @@ func pairPhone(ctx context.Context, st *session.Store, existing *session.File, c
 	defer wcancel()
 	auth, err := p.Wait(wctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	fmt.Println("\n  Linked to your phone.")
+	return auth, nil
+}
 
-	now := time.Now()
-	f := &session.File{Auth: auth, PairedAt: now, LastContact: now}
-	if existing != nil {
-		f.Settings, f.ReplyLog = existing.Settings, existing.ReplyLog
-		fmt.Println("  Kept your current settings (see them with: gm-reader settings).")
-	} else {
-		fmt.Println()
-		fmt.Println("  Claude can always read and search your messages. It can also send")
-		fmt.Println("  messages, react, start new chats and send files, but only if you allow it.")
-		fmt.Println("  If you allow it, every message, new chat and file pops up a Yes/No box on")
-		fmt.Println("  this computer first, and nothing is sent unless you click Yes.")
-		fmt.Println("  (Reactions don't show the box. You can change this later with `gm-reader settings`.)")
-		allow := yes("\n  Let Claude send messages, react, start chats and send files?")
-		f.Settings = session.Settings{
-			AllowSend: allow, AllowReact: allow, AllowAttachments: allow, AllowNewChats: allow,
-			ConfirmMode: session.ConfirmDialog,
-		}
+const browserCheckSteps = `
+  Google wants an extra check in a real browser. In the same Firefox window you
+  signed in with (still showing the page of code-like text):
+
+  1. Press F12 and click the "Console" tab.
+  2. Paste the script below and press Enter. The first time, Firefox asks you to
+     type "allow pasting" and press Enter before it lets you paste.
+  3. The page turns into one box of text, already selected. Press Ctrl+C.
+`
+
+// askBrowserCheck walks the user through the browser check on this computer.
+func askBrowserCheck() (string, error) {
+	fmt.Print(browserCheckSteps, "\n")
+	fmt.Print(gm.BrowserCheckScript())
+	if clipboard.Supported {
+		ask("  Once you have copied the result, press Enter here... ")
+		return clipboard.ReadText()
 	}
-	if err := st.Save(f); err != nil {
-		return fmt.Errorf("linked, but could not save the pairing: %w", err)
-	}
-	return nil
+	return ask("  Paste the result here and press Enter: "), nil
 }
 
 // refreshSignIn replaces the Google cookies in an existing pairing.
@@ -280,6 +319,9 @@ func runPair(ctx context.Context, args []string) error {
 	curlFile := fs.String("curl-file", "", "read a copied cURL command from this file instead of signing in")
 	manual := fs.Bool("manual", false, "copy the sign-in from Firefox by hand instead of automatically")
 	firefox := fs.String("firefox", "", "path to firefox.exe, if gm-reader can't find it")
+	fromStdin := fs.Bool("stdin", false, "never ask questions: read the copied cURL command (or, with --resume, the browser check's result) from standard input")
+	replace := fs.Bool("replace", false, "with --stdin: replace an existing pairing once the new one works")
+	resume := fs.Bool("resume", false, "with --stdin: continue after Google's browser check")
 	debug := fs.Bool("debug", false, "write detailed logs (may include more technical detail; never message text)")
 	_ = fs.Parse(args)
 
@@ -290,6 +332,9 @@ func runPair(ctx context.Context, args []string) error {
 		return err
 	}
 	existing, loadErr := st.Load()
+	if *fromStdin {
+		return pairFromStdin(ctx, st, existing, loadErr, pairMode{refresh: *refresh, replace: *replace, resume: *resume}, libgmLog)
+	}
 	src := cookieSource{curlFile: *curlFile, firefox: *firefox, manual: *manual}
 
 	if *refresh {

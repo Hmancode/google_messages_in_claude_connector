@@ -85,7 +85,7 @@ func TestMessagesFetchedOldestFirst(t *testing.T) {
 func TestLibgmLogRedaction(t *testing.T) {
 	var buf bytes.Buffer
 	l := LibgmLogger(&buf, true)
-	l.Warn().Str("data", canary).Bytes("resp_body", []byte(canary)).Msg("Got unknown message")
+	l.Warn().Str("data", canary).Bytes("resp_body", []byte(canary)).Str("decrypted_data", canary).Str("some_new_field", canary).Strs("type", []string{canary}).Msg("Got unknown message")
 	l.Info().Str("action", "fine").Msg("ok")
 	out := buf.String()
 	if strings.Contains(out, canary) {

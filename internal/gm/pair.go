@@ -21,11 +21,53 @@ type Pairing struct {
 	cancel context.CancelFunc
 }
 
+// NeedsBrowserCheck means Google wants proof from a real browser before it
+// allows pairing. The user runs BrowserCheckScript in the window they signed in
+// with, and pairing continues with ResumePairing.
+type NeedsBrowserCheck struct {
+	Auth []byte // unfinished sign-in; secret
+}
+
+func (*NeedsBrowserCheck) Error() string {
+	return "Google asked for an extra browser check before pairing"
+}
+
 // StartPairing signs in with the given Google cookies and asks the phone to
-// show an emoji. It returns the emoji the user must tap on the phone.
+// show an emoji. It returns the emoji the user must tap on the phone, or a
+// *NeedsBrowserCheck error.
 func StartPairing(ctx context.Context, cookies map[string]string, libgmLog zerolog.Logger) (*Pairing, string, error) {
 	ad := libgm.NewAuthData()
 	ad.SetCookies(cookies)
+	return startPairing(ctx, ad, nil, libgmLog)
+}
+
+// ResumePairing continues after a NeedsBrowserCheck error with the script's output.
+func ResumePairing(ctx context.Context, authJSON []byte, scriptOutput string, libgmLog zerolog.Logger) (*Pairing, string, error) {
+	ad := libgm.NewAuthData()
+	if err := json.Unmarshal(authJSON, ad); err != nil {
+		return nil, "", fmt.Errorf("the unfinished sign-in is unreadable: %w", err)
+	}
+	token, err := libgm.ParseBotGuardToken(strings.TrimSpace(scriptOutput))
+	if err != nil {
+		return nil, "", fmt.Errorf("the browser check did not work: %w", err)
+	}
+	if token == nil {
+		return nil, "", errors.New("the browser check's output is empty")
+	}
+	token.Token.IsRetry = 1
+	return startPairing(ctx, ad, token, libgmLog)
+}
+
+// BrowserCheckScript is what the user pastes into the browser's console on
+// messages.google.com. It leaves the text ResumePairing needs in a selected
+// box, because consoles cut long text short.
+func BrowserCheckScript() string {
+	return "(async () => {\nconst r = await " + strings.TrimSpace(libgm.BotGuardExtractJS) + ";\n" +
+		"const t = document.createElement('textarea');\nt.value = r.botguard_token;\n" +
+		"document.body.replaceChildren(t);\nt.focus();\nt.select();\n})();\n"
+}
+
+func startPairing(ctx context.Context, ad *libgm.AuthData, token *libgm.BotGuardToken, libgmLog zerolog.Logger) (*Pairing, string, error) {
 	raw := libgm.NewClient(ad, nil, libgmLog, exhttp.SensibleClientSettings)
 	p := &Pairing{raw: raw, api: raw}
 	p.api.SetEventHandler(func(any) {})
@@ -34,10 +76,17 @@ func StartPairing(ctx context.Context, cookies map[string]string, libgmLog zerol
 	}
 	bgCtx, cancel := context.WithCancel(context.Background())
 	p.cancel = cancel
-	emoji, ps, err := p.api.StartGaiaPairing(ctx, bgCtx)
+	emoji, ps, err := p.api.StartGaiaPairing(ctx, bgCtx, token)
 	if err != nil {
 		cancel()
 		p.api.Disconnect()
+		if errors.Is(err, events.ErrAttestationRequired) && token == nil {
+			auth, merr := json.Marshal(ad)
+			if merr != nil {
+				return nil, "", merr
+			}
+			return nil, "", &NeedsBrowserCheck{Auth: auth}
+		}
 		return nil, "", friendlyPairError(err)
 	}
 	p.ps = ps
@@ -103,6 +152,10 @@ func friendlyPairError(err error) error {
 		return errors.New("Google Messages on your phone hasn't connected to this Google account recently. On the phone: Google Messages > profile picture > Device pairing, check it uses the same Google account, then try again")
 	case errors.Is(err, libgm.ErrPairingInitTimeout):
 		return errors.New("your phone didn't respond. Make sure it is online, open Google Messages on it, and try again")
+	case errors.Is(err, events.ErrAttestationRequired):
+		return errors.New("Google did not accept the browser check. Opening Google Messages on your phone and trying again later has worked for some people")
+	case errors.Is(err, libgm.ErrPairingSuperseded):
+		return errors.New("a newer pairing request replaced this one. Run pairing again")
 	case errors.Is(err, events.ErrCallerNoPermission):
 		return errors.New("that Google account isn't allowed to use Google Messages for Web")
 	case errors.Is(err, libgm.ErrIncorrectEmoji):
