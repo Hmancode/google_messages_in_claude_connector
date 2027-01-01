@@ -41,12 +41,10 @@ var (
 	// capitals and digits such as G-482913 or X7K2P9.
 	codeDigits = regexp.MustCompile(`(^|[^\p{Nd}])\p{Nd}{4,10}($|[^\p{Nd}])|(^|[^\p{Nd}])\p{Nd}{2,4}[- ]\p{Nd}{2,4}($|[^\p{Nd}])|(^|[^\p{Nd}])\p{Nd}([- ]\p{Nd}){3,9}($|[^\p{Nd}])`)
 	codeMixed  = regexp.MustCompile(`\b[A-Z0-9]{5,10}\b`)
-	// Exactly six digits is what most codes are, so those are always hidden.
-	sixDigits = regexp.MustCompile(`(^|[^\p{Nd}.,$€£#/+-])\p{Nd}{6}($|[^\p{Nd}/-])`)
-	onlyCode  = regexp.MustCompile(`^[^\p{L}\p{Nd}]*([A-Z]{1,3}-)?(\p{Nd}{4,8}|\p{Nd}{3}[- ]\p{Nd}{3,4})[^\p{L}\p{Nd}]*$`)
-	autofill  = regexp.MustCompile(`@\S+\.\S+\s+#\S{4,}`)
-	link      = regexp.MustCompile(`(?i)https?://`)
-	linkWord  = regexp.MustCompile(`(?i)(\blog[- ]?in\b|\bsign[- ]?in\b|verify|password|reset|authenti|magic link|confirm your)`)
+	onlyCode   = regexp.MustCompile(`^[^\p{L}\p{Nd}]*([A-Z]{1,3}-)?(\p{Nd}{4,8}|\p{Nd}{3}[- ]\p{Nd}{3,4})[^\p{L}\p{Nd}]*$`)
+	autofill   = regexp.MustCompile(`@\S+\.\S+\s+#\S{4,}`)
+	link       = regexp.MustCompile(`(?i)https?://`)
+	linkWord   = regexp.MustCompile(`(?i)(\blog[- ]?in\b|\bsign[- ]?in\b|verify|password|reset|authenti|magic link|confirm your)`)
 
 	// dashes makes unusual separators ordinary: 482.913 and 482–913 to 482-913.
 	dashes    = strings.NewReplacer("–", "-", "—", "-", "‑", "-", "−", "-", "·", "-", "\u00a0", " ", "\u2009", " ", "\u202f", " ", "\u200b", "")
@@ -68,8 +66,6 @@ func LooksLikeCode(text string) bool {
 	text = dashes.Replace(text)
 	dotted := digitDots.ReplaceAllString(text, "$1-$2")
 	switch {
-	case sixDigits.MatchString(text):
-		return true
 	case codeWord.MatchString(text) && codeDigits.MatchString(dotted):
 		return true
 	case onlyCode.MatchString(text), autofill.MatchString(text):

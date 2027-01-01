@@ -55,7 +55,7 @@ func TestCodes(t *testing.T) {
 	}
 	for _, s := range []string{
 		"Dinner at 7?", "See you at 18:30 tomorrow", "I'm running 10 minutes late",
-		"Call me on 555 010 2000", "It cost 1500 bucks", "The house is $450,000", "It is 21.5 degrees", "https://example.com/recipe",
+		"Call me on 555 010 2000", "It cost 1500 bucks", "My order number is 482913, can you grab it?", "We hit 120000 miles", "The house is $450,000", "It is 21.5 degrees", "https://example.com/recipe",
 		"happy new year 2027!", "",
 	} {
 		if LooksLikeCode(s) {
